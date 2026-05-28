@@ -21,8 +21,7 @@ def make_redis() -> redis.Redis:  # db=1：行情数据（tick snapshot / stream
 def make_mongo() -> MongoClient:  # writer 账号，可读可写
     return MongoClient(
         host='47.107.144.129', port=27017,
-        username=os.environ.get('MONGO_USER', 'writer'),
-        password=os.environ.get('MONGO_PASS', ''),
+        username='writer', password='Zara52%+8',
         authSource='admin',
         serverSelectionTimeoutMS=5000,
     )
