@@ -1,0 +1,438 @@
+import json
+import time
+from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
+                             QLabel, QPushButton, QScrollArea, QFrame)
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from widgets.stock_card import StockCard
+
+_TEST_CODES  = {"000001", "600000"}
+_STREAM_TTL  = 10    # 与 My_Front _CACHE_TTL_MS=10s 对齐
+_COLD_COUNT  = 3000  # 冷启动回溯条目数（约覆盖近 1~2 分钟的 tick）
+
+
+class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡片的挂单用户和剩手数据
+    refreshed = pyqtSignal(dict, dict)
+
+    def __init__(self, mongo_ust, mongo_fi, stocks, parent=None):
+        super().__init__(parent)
+        self._mongo_ust = mongo_ust
+        self._mongo_fi  = mongo_fi
+        self._stocks    = stocks
+
+    def run(self):
+        while not self.isInterruptionRequested():
+            try:
+                ust = self._mongo_ust
+                fi  = self._mongo_fi
+
+                accounts = {d["account_id"]: d["account_name"]
+                            for d in ust["accountinfo"].find(
+                                {}, {"account_id": 1, "account_name": 1, "_id": 0})}
+                custom_users = {d["acc_id"]: d["name"]
+                                for d in fi["CustomList"].find(
+                                    {}, {"acc_id": 1, "name": 1, "_id": 0})
+                                if "acc_id" in d}
+
+                def _acct_name(aid):
+                    return accounts.get(aid) or custom_users.get(aid) or f"账号{aid}"
+
+                asset_map = {d["account_id"]: d for d in ust["userasset"].find()}
+
+                from collections import defaultdict
+                orders_by_code = defaultdict(list)
+                for o in ust["userorder"].find({"side": 1, "cancelable": True}):
+                    code = o.get("code", "")
+                    if code and code not in _TEST_CODES:
+                        orders_by_code[code].append(o)
+
+                result = {}
+                for code, code_orders in orders_by_code.items():
+                    info   = self._stocks.get(code, {})
+                    market = info.get("market", 2)
+                    remain = sum(o.get("residual_vol", 0) for o in code_orders)
+                    unique_accts = {o["account_id"] for o in code_orders}
+                    fund = sum(asset_map.get(aid, {}).get("useable_amt", 0)
+                               for aid in unique_accts)
+
+                    acct_remain = {}
+                    for o in code_orders:
+                        aid = o["account_id"]
+                        acct_remain[aid] = acct_remain.get(aid, 0) + o.get("residual_vol", 0)
+                    parts = [f"{_acct_name(aid)}:[{vol // 100}]"
+                             for aid, vol in acct_remain.items()]
+                    usr_label = "用户: " + "  ".join(parts)
+
+                    buy_ord_count = sum(o.get("vol", 0) for o in code_orders)
+                    usr_vols        = set()
+                    usr_vols_detail = {}
+                    for o in code_orders:
+                        v   = o.get("residual_vol", 0)
+                        aid = o.get("account_id")
+                        if v:
+                            hand = int(v / 100)
+                            usr_vols.add(hand)
+                            name = _acct_name(aid)
+                            usr_vols_detail.setdefault(name, [])
+                            if hand not in usr_vols_detail[name]:
+                                usr_vols_detail[name].append(hand)
+                    prefix = "SH" if market == 1 else "SZ"
+
+                    result[code] = {
+                        "full_key":          f"{prefix}{code}",
+                        "name":              info.get("name", code),
+                        "uplimit":           info.get("uplimit_pr", 0.0),
+                        "canceloff":         False,
+                        "List50":            [],
+                        "usr_label":         usr_label,
+                        "fund":              fund,
+                        "remain":            remain,
+                        "highlight_indices": [],
+                        "stock_type":        info.get("code_type", 0),
+                        "buy_ord_count":     buy_ord_count,
+                        "buy_ord_amount":    0.0,
+                        "threshold":         0.0,
+                        "usr_vols":          usr_vols,
+                        "usr_vols_detail":   usr_vols_detail,
+                    }
+
+                self.refreshed.emit(result, {})
+            except Exception as e:
+                print(f"[warn] CancelWorker: {e}")
+            self.msleep(2000)
+
+
+class _StreamWorker(QThread):  # 每 100ms xread Redis tick stream，驱动五十档量能矩阵实时刷新
+    snap_update   = pyqtSignal(str, list)
+    stream_update = pyqtSignal(str, list)
+    new_code      = pyqtSignal(str, list, list)
+
+    def __init__(self, redis_client, stream_ids: dict, stocks: dict,
+                 seen_codes: set, parent=None):
+        super().__init__(parent)
+        self._r          = redis_client
+        self._stream_ids = dict(stream_ids)
+        self._stocks     = stocks
+        # 与 LeftPanel 共享 seen_codes，冷启动已记录的不再重复 new_code
+        self._seen_codes = seen_codes
+
+    def run(self):
+        snap_keys   = ("SZticksnap", "SHticksnap")
+        stream_keys = ("SZtickstream",)
+
+        while not self.isInterruptionRequested():
+            for stream_key in snap_keys:
+                try:
+                    entries = self._r.xread(
+                        {stream_key: self._stream_ids[stream_key]}, count=200)
+                    if not entries:
+                        continue
+                    for _stream, msgs in entries:
+                        for entry_id, fields in msgs:
+                            self._stream_ids[stream_key] = entry_id
+                            msg  = json.loads(fields.get("message", "{}"))
+                            code = msg.get("code", "")
+                            if not code or code in _TEST_CODES:
+                                continue
+                            vols = msg.get("vol_list", [])
+                            self.snap_update.emit(code, vols)
+                            if code not in self._seen_codes:
+                                self._seen_codes.add(code)
+                                info   = self._stocks.get(code, {})
+                                market = info.get("market", 2)
+                                prefix = "SH" if market == 1 else "SZ"
+                                self.new_code.emit(f"{prefix}{code}", vols, [])
+                except Exception:
+                    pass
+
+            for stream_key in stream_keys:
+                try:
+                    entries = self._r.xread(
+                        {stream_key: self._stream_ids[stream_key]}, count=200)
+                    if not entries:
+                        continue
+                    for _stream, msgs in entries:
+                        for entry_id, fields in msgs:
+                            self._stream_ids[stream_key] = entry_id
+                            msg  = json.loads(fields.get("message", "{}"))
+                            code = msg.get("code", "")
+                            if not code or code in _TEST_CODES:
+                                continue
+                            qx_list = msg.get("vol_list", [])
+                            self.stream_update.emit(code, qx_list)
+                            if code not in self._seen_codes:
+                                self._seen_codes.add(code)
+                                info   = self._stocks.get(code, {})
+                                market = info.get("market", 2)
+                                prefix = "SH" if market == 1 else "SZ"
+                                self.new_code.emit(f"{prefix}{code}", [], qx_list)
+                except Exception:
+                    pass
+
+            self.msleep(100)
+
+
+class LeftPanel(QWidget):
+    def __init__(self, user_info: dict, ord_msg_inline: dict, parent=None):
+        super().__init__(parent)
+        self.user_info      = user_info
+        self.ord_msg_inline = ord_msg_inline
+        self._active_tab    = "cancel"
+        self._card_map      = {}
+        self._stream_ids    = {
+            "SZticksnap":   "0-0",
+            "SHticksnap":   "0-0",
+            "SZtickstream": "0-0",
+        }
+        self._stocks      = {}
+        self._cancel_vlay = None
+        self._snap_ts:   dict = {}   # code -> last snap epoch (float)
+        self._stream_ts: dict = {}   # code -> last stream epoch (float)
+        # 与 _StreamWorker 共享，冷启动时预填，避免重复 new_code
+        self._seen_codes: set = set()
+
+        self._build()
+        self._connect_workers()
+
+    # ── 冷启动历史扫描 ──────────────────────────────────────────────────────
+
+    def _cold_start_cards(self, r):
+        """
+        启动时回溯最近 _COLD_COUNT 条 snap 历史，为近期出现的所有 code 建卡。
+        对齐 My_Front 长期运行服务器已有内存缓存的行为：
+          - 数据新鲜（<TTL）→ 卡片立即可见
+          - 数据陈旧（>TTL）→ 卡片创建后很快被 _expire_no_user_cards 隐藏
+        """
+        for stream_key in ("SZticksnap", "SHticksnap"):
+            try:
+                # 取最近 N 条，xrevrange 从新到旧，code 第一次出现即为最新数据
+                seen_in_stream: dict = {}   # code -> (vols, ts_epoch)
+                for entry_id, fields in r.xrevrange(stream_key, count=_COLD_COUNT):
+                    msg  = json.loads(fields.get("message", "{}"))
+                    code = msg.get("code", "")
+                    if not code or code in _TEST_CODES:
+                        continue
+                    if code not in seen_in_stream:
+                        ts_epoch = int(entry_id.split("-")[0]) / 1000.0
+                        seen_in_stream[code] = (msg.get("vol_list", []), ts_epoch)
+
+                for code, (vols, ts) in seen_in_stream.items():
+                    # 保留两个 stream 中最新的时间戳
+                    self._snap_ts[code] = max(self._snap_ts.get(code, 0.0), ts)
+                    self._seen_codes.add(code)   # 预标记，避免 StreamWorker 重复 new_code
+                    if code not in self._card_map:
+                        info   = self._stocks.get(code, {})
+                        market = info.get("market", 2)
+                        prefix = "SH" if market == 1 else "SZ"
+                        self._on_new_code(f"{prefix}{code}", vols, [])
+
+                print(f"[冷启动] {stream_key}: 扫描到 {len(seen_in_stream)} 个 code")
+            except Exception as e:
+                print(f"[warn] cold_start {stream_key}: {e}")
+
+    # ── workers ────────────────────────────────────────────────────────────
+
+    def _connect_workers(self):
+        try:
+            from data.db_client import make_redis
+            r = make_redis()
+            r.ping()
+
+            try:
+                from data.db_client import make_mongo
+                mc = make_mongo()
+                mongo_ust = mc["UST_Cloud"]
+                mongo_fi  = mc["Front_Info"]
+                self._stocks = {d["code"]: d for d in mongo_ust["stocklist"].find(
+                    {}, {"code": 1, "name": 1, "uplimit_pr": 1, "market": 1,
+                         "code_type": 1, "_id": 0})}
+
+                self._cancel_worker = _CancelWorker(mongo_ust, mongo_fi, self._stocks)
+                self._cancel_worker.refreshed.connect(self._apply_cancel_refresh)
+                self._cancel_worker.start()
+            except Exception as me:
+                print(f"[warn] left_panel MongoDB 连接失败: {me}")
+
+            # 冷启动必须先于设置 stream_ids：已建卡的历史数据不会被重复触发 new_code
+            self._cold_start_cards(r)
+
+            # ② 设置 StreamWorker 起点为当前最新（冷启动已覆盖历史）
+            for key in list(self._stream_ids):
+                entries = r.xrevrange(key, count=1)
+                if entries:
+                    self._stream_ids[key] = entries[0][0]
+
+            # ③ 启动实时 StreamWorker
+            self._stream_worker = _StreamWorker(
+                r, self._stream_ids, self._stocks, self._seen_codes)
+            self._stream_worker.snap_update.connect(self._on_snap_update)
+            self._stream_worker.stream_update.connect(self._on_stream_update)
+            self._stream_worker.new_code.connect(self._on_new_code)
+            self._stream_worker.start()
+
+            # ④ 过期检查（10s TTL，对齐 My_Front _expire_cache）
+            self._expire_timer = QTimer(self)
+            self._expire_timer.timeout.connect(self._expire_no_user_cards)
+            self._expire_timer.start(2000)
+
+            print("[OK] LeftPanel 后台线程已启动（Redis 流 + 撤单刷新）")
+        except Exception as e:
+            print(f"[warn] left_panel Redis 连接失败: {e}")
+
+    # ── slots ──────────────────────────────────────────────────────────────
+
+    def _apply_cancel_refresh(self, orders_data: dict, _unused: dict):  # orders_data 只含 cancelable=True 的订单；不在其中但 tick 还新鲜的卡片保持可见
+        for code, new_data in orders_data.items():
+            if code in self._card_map:
+                self._card_map[code].update_cancelable_data(new_data)
+                self._card_map[code].show()
+            else:
+                full_key = new_data.pop("full_key", f"SZ{code}")
+                card = StockCard(full_key, new_data)
+                self._card_map[code] = card
+                if self._cancel_vlay:
+                    self._cancel_vlay.insertWidget(self._cancel_vlay.count() - 1, card)
+
+        now = time.time()
+        for code, card in self._card_map.items():
+            if code not in orders_data:
+                snap_fresh   = now - self._snap_ts.get(code, 0)   <= _STREAM_TTL
+                stream_fresh = now - self._stream_ts.get(code, 0) <= _STREAM_TTL
+                if (snap_fresh or stream_fresh) and (card._snap_list or card._qx_list):
+                    card.update_cancelable_data(
+                        {"usr_vols": set(), "usr_vols_detail": {}, "fund": 0, "remain": 0})
+                    card.show()
+                else:
+                    card.hide()
+
+    def _on_snap_update(self, code: str, vols: list):  # snap 是五十档截面快照；stream 是逐笔列表，两路数据互为补充
+        self._snap_ts[code] = time.time()
+        if code in self._card_map:
+            self._card_map[code].update_snap(vols)
+
+    def _on_stream_update(self, code: str, qx_list: list):
+        self._stream_ts[code] = time.time()
+        if code in self._card_map:
+            self._card_map[code].update_stream(qx_list)
+
+    def _on_new_code(self, full_key: str, list50: list, qx_list: list):
+        bare = full_key[2:]
+        if bare in self._card_map:
+            return
+        info = self._stocks.get(bare, {})
+        data = {
+            "name":              info.get("name", bare),
+            "uplimit":           info.get("uplimit_pr", 0.0),
+            "canceloff":         False,
+            "List50":            list50 or qx_list[:50],
+            "usr_label":         "",
+            "fund":              0,
+            "remain":            0,
+            "highlight_indices": [],
+            "stock_type":        info.get("code_type", 0),
+            "buy_ord_count":     0,
+            "buy_ord_amount":    0.0,
+            "threshold":         0.0,
+            "usr_vols":          set(),
+            "usr_vols_detail":   {},
+        }
+        card = StockCard(full_key, data)
+        self._card_map[bare] = card
+        if self._cancel_vlay:
+            self._cancel_vlay.insertWidget(self._cancel_vlay.count() - 1, card)
+
+    def _expire_no_user_cards(self):
+        """
+        对齐 My_Front _expire_cache 规则：
+          - snap / stream 任一在 TTL 内有更新 → 保留
+          - 两个都超时 + 无用户订单 → 隐藏
+          - 两个都超时 + 有用户订单 → 不处理（由 _apply_cancel_refresh 维护）
+        """
+        now = time.time()
+        for code, card in self._card_map.items():
+            if card._usr_vols_detail or card._usr_vols:
+                continue
+            snap_ts   = self._snap_ts.get(code, 0)
+            stream_ts = self._stream_ts.get(code, 0)
+            snap_exp   = (now - snap_ts)   > _STREAM_TTL if snap_ts   else True
+            stream_exp = (now - stream_ts) > _STREAM_TTL if stream_ts else True
+            if snap_exp and stream_exp:
+                card.hide()
+
+    # ── UI ─────────────────────────────────────────────────────────────────
+
+    def _build(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        tab_bar = QWidget()
+        tab_bar.setObjectName("titleBar")
+        tab_layout = QHBoxLayout(tab_bar)
+        tab_layout.setContentsMargins(0, 0, 0, 0)
+        tab_layout.setSpacing(0)
+
+        self.btn_cancel = QPushButton("撤单界面")
+        self.btn_cancel.setObjectName("tabBtn")
+        self.btn_cancel.setProperty("active", "true")
+        self.btn_cancel.setFixedHeight(38)
+
+        self.btn_buy = QPushButton("买入界面")
+        self.btn_buy.setObjectName("tabBtn")
+        self.btn_buy.setProperty("active", "false")
+        self.btn_buy.setFixedHeight(38)
+
+        tab_layout.addWidget(self.btn_cancel)
+        tab_layout.addWidget(self.btn_buy)
+        tab_layout.addStretch()
+
+        self.cancel_area = self._build_cancel_tab()
+        self.buy_area    = self._build_buy_tab()
+        self.buy_area.setVisible(False)
+
+        root.addWidget(tab_bar)
+        root.addWidget(self.cancel_area, 1)
+        root.addWidget(self.buy_area, 1)
+
+        self.btn_cancel.clicked.connect(lambda: self._switch("cancel"))
+        self.btn_buy.clicked.connect(lambda: self._switch("buy"))
+
+    def _switch(self, tab: str):
+        self._active_tab = tab
+        is_cancel = (tab == "cancel")
+        self.btn_cancel.setProperty("active", "true" if is_cancel else "false")
+        self.btn_buy.setProperty("active", "false" if is_cancel else "true")
+        self.btn_cancel.style().unpolish(self.btn_cancel)
+        self.btn_cancel.style().polish(self.btn_cancel)
+        self.btn_buy.style().unpolish(self.btn_buy)
+        self.btn_buy.style().polish(self.btn_buy)
+        self.cancel_area.setVisible(is_cancel)
+        self.buy_area.setVisible(not is_cancel)
+
+    def _build_cancel_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        container = QWidget()
+        vlay = QVBoxLayout(container)
+        vlay.setContentsMargins(4, 4, 4, 4)
+        vlay.setSpacing(6)
+        self._cancel_vlay = vlay
+
+        for key, data in self.ord_msg_inline.items():
+            card = StockCard(key, data)
+            self._card_map[key[2:]] = card
+            vlay.addWidget(card)
+        vlay.addStretch()
+
+        scroll.setWidget(container)
+        return scroll
+
+    def _build_buy_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lbl = QLabel("功能待开发")
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setStyleSheet("color:#546e7a; font-size:14px;")
+        lay.addWidget(lbl)
+        return w

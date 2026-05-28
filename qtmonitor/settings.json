@@ -1,0 +1,22 @@
+{
+  "confirm_sell": true,
+  "confirm_cancel": true,
+  "strategies": [
+    {
+      "type": "定时定量",
+      "param1": 2000,
+      "param2": 3000
+    },
+    {
+      "type": "定时定比例卖出",
+      "param1": 100,
+      "param2": 3000
+    },
+    {
+      "type": "低买一量",
+      "param1": 2000,
+      "param2": 3000
+    }
+  ],
+  "default_strategy_idx": 1
+}

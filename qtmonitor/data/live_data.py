@@ -1,0 +1,314 @@
+import json
+import datetime
+from collections import defaultdict
+from .db_client import make_redis, make_mongo
+
+_ORDER_STATE = {0: "未知", 1: "已报", 2: "部分成交", 3: "全部成交", 4: "部成部撤", 5: "已撤单", 6: "拒绝"}
+_MARKET_CN   = {1: "沪市", 2: "深市"}
+_TEST_CODES       = {"000001", "600000"}
+_ALLOWED_ASSET_IDS = {3, 22, 23, 24, 30, 96}
+
+# ── 模块级 Stream 缓存 ────────────────────────────────────────────
+_STREAM_CACHE = {
+    'SZticksnap':   {},   # code -> vol_list (50 ints)
+    'SHticksnap':   {},
+    'SZtickstream': {},   # code -> QxList
+}
+
+# ── 静态表日级缓存（stocklist / accountinfo / CustomList）────────
+_STATIC = {
+    'stocks':       None,
+    'accounts':     None,
+    'custom_users': None,
+    'date':         None,
+}
+
+
+def _usr(name, market):
+    return f"{name}（{_MARKET_CN.get(market, '')}）"
+
+
+def _last_pr(r, code, market=None):
+    try:
+        if market is None:
+            market = 1 if code.startswith('6') else 2
+        raw = r.get(f"tick$:{market}$:{code}")
+        return json.loads(raw).get('last_pr', 0.0) if raw else 0.0
+    except Exception:
+        return 0.0
+
+
+def _cold_start_stream(r, codes: set):
+    for stream in ('SZticksnap', 'SHticksnap', 'SZtickstream'):
+        try:
+            for _entry_id, fields in r.xrevrange(stream, count=100):
+                msg = json.loads(fields.get('message', '{}'))
+                c = msg.get('code', '')
+                if c not in _STREAM_CACHE[stream]:
+                    if stream in ('SZticksnap', 'SHticksnap'):
+                        vols = msg.get('vol_list', [])
+                        _STREAM_CACHE[stream][c] = (vols + [0] * 50)[:50]
+                    else:
+                        _STREAM_CACHE[stream][c] = msg.get('vol_list', [])
+        except Exception:
+            pass
+
+
+def _ensure_static(ust, fi):  # stocklist/accountinfo/CustomList 盘中不变，当日首次调用才查库
+    if _STATIC['date'] == datetime.date.today():
+        return
+    _STATIC['stocks'] = {d['code']: d for d in ust['stocklist'].find(
+        {}, {'code': 1, 'name': 1, 'uplimit_pr': 1, 'downlimit_pr': 1, 'market': 1, 'code_type': 1, '_id': 0})}
+    _STATIC['accounts'] = {d['account_id']: d['account_name']
+                           for d in ust['accountinfo'].find(
+                               {}, {'account_id': 1, 'account_name': 1, '_id': 0})}
+    _STATIC['custom_users'] = {d['acc_id']: d['name']
+                               for d in fi['CustomList'].find(
+                                   {}, {'acc_id': 1, 'name': 1, '_id': 0})
+                               if 'acc_id' in d}
+    _STATIC['date'] = datetime.date.today()
+
+
+def _build_order_row(d, stocks, acct_name_fn):  # load_all 和 refresh_orders 共用，把 userorder 文档转成 UI dict
+    code = d.get('code', '')
+    mkt  = d.get('market', 2)
+    ts   = d.get('order_time', '')
+    if hasattr(ts, 'strftime'):
+        ts = ts.strftime('%H:%M:%S')
+    elif isinstance(ts, str) and ' ' in ts:
+        ts = ts.split(' ')[1][:8]
+    return {
+        'acc_id':     d.get('account_id'),
+        'code':       code,
+        'usr':        _usr(acct_name_fn(d.get('account_id')), mkt),
+        'codename':   stocks.get(code, {}).get('name', code),
+        'notradevol': d.get('residual_vol', 0),
+        'total_vol':  d.get('vol', 0),
+        'order_time': ts,
+        'state':      _ORDER_STATE.get(d.get('order_state', 0), '未知'),
+        'price':      d.get('price', 0.0),
+        'local_id':   str(d.get('order_id', '')),
+        'cancelable': d.get('cancelable', False),
+    }
+
+
+def _build_positions(ust, r, stocks, sell_status, acct_name_fn):  # 返回 (trade_hold, past_hold)，两个调用者共用同一套查询逻辑
+    trade_hold = []
+    for d in ust['userposition'].find({'init_vol': 0, 'cur_vol': {'$gt': 0}}):
+        code = d['code']
+        market = d.get('market', 2)
+        last   = _last_pr(r, code, market)
+        cur_vol, init_vol = d.get('cur_vol', 0), d.get('init_vol', 0)
+        cost_pr, trade_amt = d.get('cost_pr', 0.0), d.get('trade_amt', 0.0)
+        last_pr  = last if last else cost_pr
+        sold_vol = max(init_vol - cur_vol, 0)
+        trade_hold.append({
+            'usr':      _usr(acct_name_fn(d['account_id']), market),
+            'code':     code,
+            'codename': stocks.get(code, {}).get('name', code),
+            'sellable': d.get('sellable_vol', 0),
+            'curvol':   cur_vol,
+            'value':    round(cur_vol * last_pr, 2),
+            'cost':     round(cost_pr, 2),
+            'profit':   round(cur_vol * (last_pr - cost_pr) + (trade_amt - cost_pr * sold_vol), 2),
+            'off':      (sell_status.get(code, 0) == 0),
+        })
+
+    past_hold = []
+    for d in ust['userposition'].find({'init_vol': {'$gt': 0}}):
+        code = d['code']
+        market = d.get('market', 2)
+        last   = _last_pr(r, code, market)
+        info   = stocks.get(code, {})
+        cur_vol, init_vol = d.get('cur_vol', 0), d.get('init_vol', 0)
+        cost_pr, trade_amt = d.get('cost_pr', 0.0), d.get('trade_amt', 0.0)
+        last_pr  = last if last else cost_pr
+        sold_vol = max(init_vol - cur_vol, 0)
+        past_hold.append({
+            'acc_id':    d['account_id'],
+            'usr':       _usr(acct_name_fn(d['account_id']), market),
+            'code':      code,
+            'codename':  stocks.get(code, {}).get('name', code),
+            'sellable':  d.get('sellable_vol', 0),
+            'curvol':    cur_vol,
+            'value':     round(cur_vol * last_pr, 2),
+            'cost':      round(cost_pr, 2),
+            'profit':    round(cur_vol * (last_pr - cost_pr) + (trade_amt - cost_pr * sold_vol), 2),
+            'off':       (sell_status.get(code, 0) == 0),
+            'uplimit':   info.get('uplimit_pr', 0.0),
+            'downlimit': info.get('downlimit_pr', 0.0),
+            'last_pr':   last_pr,
+        })
+
+    return trade_hold, past_hold
+
+
+def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需的全量初始数据
+    r   = make_redis()
+    mc  = make_mongo()
+    ust = mc['UST_Cloud']
+    fi  = mc['Front_Info']
+
+    _ensure_static(ust, fi)
+    stocks       = _STATIC['stocks']
+    accounts     = _STATIC['accounts']
+    custom_users = _STATIC['custom_users']
+
+    def _acct_name(account_id):
+        return accounts.get(account_id) or custom_users.get(account_id) or f"账号{account_id}"
+
+    sell_status = {d['code']: d.get('status', 0)
+                   for d in ust['user_sell_task'].find({'status': 1})}
+
+    asset_list = list(ust['userasset'].find())
+    asset_map  = {d['account_id']: d for d in asset_list}
+
+    _cold_start_stream(r, set())
+
+    buy_orders_all = list(ust['userorder'].find({'side': 1}))
+    orders_by_code: dict = defaultdict(list)
+    for o in buy_orders_all:
+        orders_by_code[o['code']].append(o)
+
+    ORD_MSG_INLINE = {}
+    for code, code_orders in orders_by_code.items():
+        if code in _TEST_CODES:
+            continue
+        vol50 = (_STREAM_CACHE['SZticksnap'].get(code)
+                 or _STREAM_CACHE['SHticksnap'].get(code))
+        if not vol50:
+            continue
+
+        info   = stocks.get(code, {})
+        market = info.get('market', 2)
+
+        remain = sum(o.get('residual_vol', 0) for o in code_orders)
+
+        unique_accts = {o['account_id'] for o in code_orders}
+        fund = sum(asset_map.get(aid, {}).get('useable_amt', 0)
+                   for aid in unique_accts)
+
+        acct_remain: dict = {}
+        for o in code_orders:
+            aid = o['account_id']
+            acct_remain[aid] = acct_remain.get(aid, 0) + o.get('residual_vol', 0)
+        parts = [f"{_acct_name(aid)}:[{vol}]" for aid, vol in acct_remain.items()]
+        usr_label = "用户: " + "  ".join(parts)
+
+        canceloff = not any(o.get('cancelable', False) for o in code_orders)
+
+        buy_ord_count = sum(o.get('vol', 0) for o in code_orders)
+
+        prefix = 'SH' if market == 1 else 'SZ'
+        ORD_MSG_INLINE[f"{prefix}{code}"] = {
+            'name':              info.get('name', code),
+            'uplimit':           info.get('uplimit_pr', 0.0),
+            'canceloff':         canceloff,
+            'List50':            vol50,
+            'usr_label':         usr_label,
+            'fund':              fund,
+            'remain':            remain,
+            'highlight_indices': [],
+            'stock_type':        info.get('code_type', 0),
+            'buy_ord_count':     buy_ord_count,
+            'buy_ord_amount':    0.0,
+            'threshold':         0.0,
+        }
+
+    TRADE_HOLD, PAST_HOLD = _build_positions(ust, r, stocks, sell_status, _acct_name)
+
+    USR_ASSET = []
+    for d in asset_list:
+        aid    = d.get('account_id')
+        market = d.get('market')
+        if aid not in _ALLOWED_ASSET_IDS or market not in (1, 2):
+            continue
+        name = accounts.get(aid, f'账号{aid}')
+        mkt_str = '沪市' if market == 1 else '深市'
+        USR_ASSET.append({
+            'usr':         f'{name}（{mkt_str}）',
+            'avail_asset': round(d.get('useable_amt', 0) / 10000, 2),
+            'avail_fund':  round(d.get('total_amt',   0) / 10000, 2),
+        })
+
+    def _orders(side):
+        result = [_build_order_row(d, stocks, _acct_name)
+                  for d in ust['userorder'].find({'side': side})
+                  if d.get('code', '') not in _TEST_CODES]
+        result.sort(key=lambda x: x['order_time'], reverse=True)
+        return result
+
+    BUY_ORDIN  = _orders(1)
+    SELL_ORDIN = _orders(2)
+
+    sell_tasks = list(ust['user_sell_task'].find({'status': 1}, {'code': 1, '_id': 0}))
+    first_sell_code = sell_tasks[0]['code'] if sell_tasks else None
+    if first_sell_code:
+        info = stocks.get(first_sell_code, {})
+        SELL_STOCK = {
+            'name':      info.get('name', first_sell_code),
+            'code':      first_sell_code,
+            'uplimit':   info.get('uplimit_pr', 0.0),
+            'downlimit': info.get('downlimit_pr', 0.0),
+            'current':   _last_pr(r, first_sell_code) or info.get('uplimit_pr', 0.0),
+        }
+    else:
+        SELL_STOCK = {'name': '无', 'code': '000000', 'uplimit': 0.0, 'downlimit': 0.0, 'current': 0.0}
+
+    total_avail  = sum(d.get('useable_amt', 0) for d in asset_list)
+    total_margin = sum(d.get('margin_amt',  0) for d in asset_list)
+    total_asset  = sum(d.get('total_amt',   0) for d in asset_list)
+    USER_INFO = {
+        'username':     next(iter(accounts.values()), '用户'),
+        'total_avail':  round(total_avail  / 10000),
+        'total_margin': round(total_margin / 10000),
+        'total_asset':  round(total_asset  / 10000),
+    }
+
+    return (USER_INFO, ORD_MSG_INLINE, TRADE_HOLD, PAST_HOLD,
+            USR_ASSET, BUY_ORDIN, SELL_ORDIN, SELL_STOCK)
+
+
+def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用已缓存的静态表，只刷新持仓/委托/资产
+    ust = mc['UST_Cloud']
+    fi  = mc['Front_Info']
+
+    _ensure_static(ust, fi)
+    stocks       = _STATIC['stocks']
+    accounts     = _STATIC['accounts']
+    custom_users = _STATIC['custom_users']
+
+    def _acct_name(aid):
+        return accounts.get(aid) or custom_users.get(aid) or f'账号{aid}'
+
+    asset_list  = list(ust['userasset'].find())
+    sell_status = {d['code']: d.get('status', 0)
+                   for d in ust['user_sell_task'].find({'status': 1})}
+
+    def _orders(side):
+        result = [_build_order_row(d, stocks, _acct_name)
+                  for d in ust['userorder'].find({'side': side})
+                  if d.get('code', '') not in _TEST_CODES]
+        result.sort(key=lambda x: x['order_time'], reverse=True)
+        return result
+
+    buy_ordin  = _orders(1)
+    sell_ordin = _orders(2)
+
+    trade_hold, past_hold = _build_positions(ust, r, stocks, sell_status, _acct_name)
+
+    usr_asset = []
+    for d in asset_list:
+        aid    = d.get('account_id')
+        market = d.get('market')
+        if aid not in _ALLOWED_ASSET_IDS or market not in (1, 2):
+            continue
+        name = accounts.get(aid, f'账号{aid}')
+        mkt_str = '沪市' if market == 1 else '深市'
+        usr_asset.append({
+            'usr':         f'{name}（{mkt_str}）',
+            'avail_asset': round(d.get('useable_amt', 0) / 10000, 2),
+            'avail_fund':  round(d.get('total_amt',   0) / 10000, 2),
+        })
+
+    return buy_ordin, sell_ordin, trade_hold, past_hold, usr_asset

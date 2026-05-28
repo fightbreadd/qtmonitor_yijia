@@ -1,0 +1,126 @@
+﻿from PyQt6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
+                             QLabel, QPushButton, QSplitter, QApplication)
+from PyQt6.QtCore import Qt, QPoint
+from PyQt6.QtGui import QFont
+from ui.left_panel import LeftPanel
+from ui.right_panel import RightPanel
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, user_info, ord_msg_inline, trade_hold, past_hold,
+                 usr_asset, buy_ordin, sell_ordin, sell_stock):
+        super().__init__()
+        self.setWindowTitle("YJ测试")
+        self.resize(1380, 860)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+        self._drag_pos = None
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        bar, btn_settings = self._build_title_bar()
+        root.addWidget(bar)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(6)
+
+        self._left = LeftPanel(user_info, ord_msg_inline)
+        self._right = RightPanel(trade_hold, past_hold, usr_asset,
+                                 buy_ordin, sell_ordin, sell_stock)
+
+        splitter.addWidget(self._left)
+        splitter.addWidget(self._right)
+        splitter.setStretchFactor(0, 4)
+        splitter.setStretchFactor(1, 6)
+
+        root.addWidget(splitter, 1)
+
+        btn_settings.clicked.connect(self._open_settings)
+
+    def closeEvent(self, event):
+        for attr in ('_stream_worker', '_cancel_worker'):
+            w = getattr(self._left, attr, None)
+            if w and w.isRunning():
+                w.requestInterruption()
+                w.wait(3000)
+        w = getattr(self._right, '_worker', None)
+        if w and w.isRunning():
+            w.requestInterruption()
+            w.wait(3000)
+        event.accept()
+
+    def _open_settings(self):
+        from widgets.settings_dialog import SettingsDialog
+        dlg = SettingsDialog(self)
+        dlg.settings_saved.connect(
+            lambda s: self._right._sell_panel.refresh_strategies(s.get("strategies", [])))
+        dlg.exec()
+
+    def _build_title_bar(self):
+        bar = QWidget()
+        bar.setObjectName("titleBar")
+        bar.setFixedHeight(40)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(12, 0, 4, 0)
+        lay.setSpacing(6)
+
+        title = QLabel("YJ测试")
+        title.setObjectName("titleLabel")
+
+        btn_settings = QPushButton("⚙")
+        btn_settings.setObjectName("titleBtn")
+        btn_settings.setFixedSize(32, 32)
+        btn_settings.setToolTip("交易默认设置")
+
+        btn_user = QPushButton("👤")
+        btn_user.setObjectName("titleBtn")
+        btn_user.setFixedSize(32, 32)
+
+        lay.addWidget(title)
+        lay.addWidget(btn_settings)
+        lay.addWidget(btn_user)
+        lay.addStretch()
+
+        btn_min = QPushButton("─")
+        btn_min.setObjectName("minBtn")
+        btn_min.setFixedSize(40, 32)
+        btn_min.clicked.connect(self.showMinimized)
+
+        btn_max = QPushButton("□")
+        btn_max.setObjectName("maxBtn")
+        btn_max.setFixedSize(40, 32)
+        btn_max.clicked.connect(self._toggle_max)
+
+        btn_close = QPushButton("✕")
+        btn_close.setObjectName("closeBtn")
+        btn_close.setFixedSize(40, 32)
+        btn_close.clicked.connect(QApplication.instance().quit)
+
+        lay.addWidget(btn_min)
+        lay.addWidget(btn_max)
+        lay.addWidget(btn_close)
+
+        bar.mousePressEvent   = self._title_press
+        bar.mouseMoveEvent    = self._title_move
+        bar.mouseReleaseEvent = self._title_release
+        return bar, btn_settings
+
+    def _toggle_max(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _title_press(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def _title_move(self, event):
+        if self._drag_pos and event.buttons() == Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def _title_release(self, event):
+        self._drag_pos = None

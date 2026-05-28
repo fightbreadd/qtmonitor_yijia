@@ -1,0 +1,11 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+logs/
+ssl/
+.env
+*.log
+data/*.bak*
+ui/*.bak*
+widgets/*.bak*

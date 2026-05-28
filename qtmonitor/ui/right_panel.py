@@ -1,0 +1,437 @@
+from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+                             QPushButton, QTableWidget, QTableWidgetItem,
+                             QAbstractItemView, QHeaderView, QFrame,
+                             QSplitter, QComboBox, QDoubleSpinBox, QSpinBox,
+                             QRadioButton, QButtonGroup, QCheckBox, QSizePolicy,
+                             QMenu, QAbstractSpinBox, QMessageBox)
+from PyQt6.QtCore import Qt, QSize, QTimer
+from PyQt6.QtGui import QColor, QFont
+from widgets.state_badge import StateBadge
+from data.ctrl import send as _send_ctrl
+from widgets.sell_panel import SellPanel
+
+
+class RightPanel(QWidget):
+    def __init__(self, trade_hold, past_hold, usr_asset, buy_ordin, sell_ordin, sell_stock, parent=None):
+        super().__init__(parent)
+        self.setObjectName("rightPanel")
+        self.trade_hold = trade_hold
+        self.past_hold  = past_hold
+        self.usr_asset  = usr_asset
+        self.buy_ordin  = buy_ordin
+        self.sell_ordin = sell_ordin
+        self.sell_stock = sell_stock
+        self._active_top = "hold_today"
+        self._past_sort_key = None
+        self._past_sort_asc = True
+        self._sell_toggle_states = {}
+        self._cancelled_order_ids = set()  # local_id已发撤单，刷新时保留状态
+        self._build()
+        self._start_db_refresh()
+
+    def _build(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setHandleWidth(2)
+        splitter.addWidget(self._build_top())
+        splitter.addWidget(self._build_bottom())
+        splitter.setSizes([480, 420])
+        root.addWidget(splitter)
+
+    def _build_top(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        tab_bar = QWidget(); tab_bar.setObjectName("titleBar")
+        tlay = QHBoxLayout(tab_bar); tlay.setContentsMargins(0, 0, 0, 0); tlay.setSpacing(0)
+        tabs = [("hold_today","今持仓",False),("hold_past","昨持仓",True),
+                ("asset","账号信息",False),("buy_record","买委托列表",True)]
+        self._top_btns = {}
+        for key, label, has_check in tabs:
+            btn = QPushButton(label); btn.setObjectName("tabBtn")
+            btn.setProperty("active", "true" if key == self._active_top else "false")
+            btn.setFixedHeight(38)
+            btn.clicked.connect(lambda _, k=key: self._switch_top(k))
+            self._top_btns[key] = btn; tlay.addWidget(btn)
+            if has_check:
+                cb = QCheckBox(); cb.setChecked(True)
+                cb.setStyleSheet("margin-left:2px;margin-right:6px;"); tlay.addWidget(cb)
+                if key == "hold_past":   self._cb_past_hold = cb; cb.toggled.connect(self._filter_past_hold)
+                if key == "buy_record":  self._cb_buy_record = cb; cb.toggled.connect(self._filter_buy_record)
+        tlay.addStretch()
+        self.page_hold_today = self._build_hold_table(self.trade_hold, show_op=False)
+        self.page_hold_past  = self._build_hold_table(self.past_hold,  show_op=True)
+        self._filter_past_hold(True)
+        self.page_hold_past.cellClicked.connect(self._on_past_hold_click)
+        hdr = self.page_hold_past.horizontalHeader(); hdr.setSectionsClickable(True)
+        hdr.sectionClicked.connect(self._on_past_hold_header_click)
+        self.page_asset      = self._build_asset_table()
+        self.page_buy_record = self._build_order_table(self.buy_ordin, show_traded=False)
+        self._filter_buy_record(True)
+        for page, key in [(self.page_hold_today,"hold_today"),(self.page_hold_past,"hold_past"),
+                          (self.page_asset,"asset"),(self.page_buy_record,"buy_record")]:
+            page.setVisible(key == self._active_top)
+        lay.addWidget(tab_bar)
+        for page in [self.page_hold_today, self.page_hold_past, self.page_asset, self.page_buy_record]:
+            lay.addWidget(page, 1)
+        return w
+
+    def _switch_top(self, key):
+        self._active_top = key
+        pages = {"hold_today": self.page_hold_today, "hold_past": self.page_hold_past,
+                 "asset": self.page_asset, "buy_record": self.page_buy_record}
+        for k, btn in self._top_btns.items():
+            active = (k == key)
+            btn.setProperty("active", "true" if active else "false")
+            btn.style().unpolish(btn); btn.style().polish(btn)
+            pages[k].setVisible(active)
+
+    def _make_table(self, headers):
+        t = QTableWidget(0, len(headers))
+        t.setHorizontalHeaderLabels(headers)
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        t.setAlternatingRowColors(True)
+        t.verticalHeader().setVisible(False)
+        t.verticalHeader().setDefaultSectionSize(26)
+        t.horizontalHeader().setStretchLastSection(True)
+        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        t.horizontalHeader().setMinimumSectionSize(60)
+        return t
+
+    def _add_item(self, table, row, col, text, color=None, align=Qt.AlignmentFlag.AlignCenter):
+        item = QTableWidgetItem(str(text))
+        item.setTextAlignment(align)
+        item.setForeground(QColor(color if color else "#ccd9e8"))
+        table.setItem(row, col, item)
+
+    def _build_hold_table(self, data, show_op):
+        headers = ["帐号","股票名称","可卖数量","持仓数量","市值(万)","持仓成本","盈亏"]
+        if show_op: headers.append("操作")
+        t = self._make_table(headers)
+        for row_data in data:
+            r = t.rowCount(); t.insertRow(r)
+            self._add_item(t, r, 0, row_data["usr"])
+            t.item(r, 0).setData(Qt.ItemDataRole.UserRole, row_data)
+            self._add_item(t, r, 1, row_data["codename"])
+            self._add_item(t, r, 2, str(row_data["sellable"]))
+            self._add_item(t, r, 3, str(row_data["curvol"]))
+            self._add_item(t, r, 4, f'{row_data["value"]/10000:,.2f}')
+            self._add_item(t, r, 5, f'{row_data["cost"]:.2f}')
+            profit = row_data["profit"]
+            pc = "#f44336" if profit > 0 else ("#4caf50" if profit < 0 else "#e0e8f0")
+            self._add_item(t, r, 6, f'{profit:,.2f}', color=pc)
+            if show_op:
+                _acc = row_data.get("acc_id"); _cod = row_data.get("code","")
+                _lbl = self._sell_toggle_states.get((_acc, _cod),
+                       "关闭卖出" if not row_data.get("off") else "启动卖出")
+                op_btn = QPushButton(_lbl)
+                op_btn.setObjectName("btnCloseSell" if _lbl == "关闭卖出" else "btnStartSell")
+                op_btn.setFixedHeight(22)
+                self._bind_sell_toggle(op_btn, _acc, _cod, row_data)
+                t.setCellWidget(r, 7, self._wrap_widget(op_btn))
+        t.setColumnWidth(4, 78)
+        return t
+
+    def _build_asset_table(self):
+        headers = ["账号名称","可用资金（万）","总资产（万）"]
+        t = self._make_table(headers)
+        for row_data in self.usr_asset:
+            r = t.rowCount(); t.insertRow(r)
+            self._add_item(t, r, 0, row_data["usr"])
+            self._add_item(t, r, 1, str(row_data["avail_asset"]))
+            self._add_item(t, r, 2, str(row_data["avail_fund"]))
+        hdr = t.horizontalHeader()
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr.setStretchLastSection(False)
+        return t
+
+    def _build_order_table(self, data, show_traded=True):
+        if show_traded:
+            headers = ["帐号","股票名称","数量","已成交数量","状态","价格","报单编号","操作"]
+        else:
+            headers = ["帐号","股票名称","未成交数量","报单时间","状态","价格","报单编号","操作"]
+        t = self._make_table(headers)
+        for row_data in data:
+            r = t.rowCount(); t.insertRow(r)
+            self._add_item(t, r, 0, row_data["usr"])
+            t.item(r, 0).setData(Qt.ItemDataRole.UserRole, row_data.get("cancelable", False))
+            self._add_item(t, r, 1, row_data["codename"])
+            if show_traded:
+                self._add_item(t, r, 2, str(row_data["notradevol"]))
+                self._add_item(t, r, 3, str(row_data.get("total_vol", 0)))
+            else:
+                self._add_item(t, r, 2, str(row_data["notradevol"]))
+                self._add_item(t, r, 3, row_data.get("order_time",""))
+            badge = StateBadge(row_data["state"])
+            t.setCellWidget(r, 4, self._wrap_widget(badge))
+            self._add_item(t, r, 5, f'{row_data["price"]:.2f}')
+            self._add_item(t, r, 6, str(row_data["local_id"]))
+            if row_data.get("cancelable"):
+                cancel_btn = QPushButton("撤单")
+                cancel_btn.setObjectName("btnTableCancel")
+                cancel_btn.setStyleSheet("background-color:#c0392b;color:white;border:none;border-radius:3px;padding:2px 8px;font-size:11px;")
+                cancel_btn.setFixedHeight(22)
+                self._bind_order_cancel(cancel_btn, row_data)
+                t.setCellWidget(r, 7, self._wrap_widget(cancel_btn))
+            else:
+                self._add_item(t, r, 7, "-")
+        t.setColumnWidth(4, 78)
+        return t
+
+    def _wrap_widget(self, widget):
+        w = QWidget(); w.setStyleSheet("background:transparent;")
+        lay = QHBoxLayout(w); lay.setContentsMargins(2, 1, 2, 1); lay.addWidget(widget)
+        return w
+
+    def _build_bottom(self):
+        w = QWidget()
+        lay = QVBoxLayout(w); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
+        sell_tab_bar = QWidget(); sell_tab_bar.setObjectName("titleBar")
+        stlay = QHBoxLayout(sell_tab_bar); stlay.setContentsMargins(0, 0, 0, 0); stlay.setSpacing(0)
+        btn_sell = QPushButton("卖出"); btn_sell.setObjectName("tabBtn")
+        btn_sell.setProperty("active", "true"); btn_sell.setFixedHeight(34)
+        stlay.addWidget(btn_sell); stlay.addStretch()
+        self._sell_panel = SellPanel(self.sell_stock, self.past_hold)
+        sell_list_header = QWidget()
+        sell_list_header.setStyleSheet("background-color:#192533;padding:3px 8px;")
+        slhlay = QHBoxLayout(sell_list_header); slhlay.setContentsMargins(8, 3, 8, 3)
+        title_lbl = QLabel("卖委托列表"); title_lbl.setObjectName("sectionTitle")
+        check = QCheckBox(); check.setChecked(True)
+        slhlay.addWidget(title_lbl); slhlay.addWidget(check); slhlay.addStretch()
+        self.page_sell_record = self._build_order_table(self.sell_ordin, show_traded=True)
+        lay.addWidget(sell_tab_bar); lay.addWidget(self._sell_panel)
+        lay.addWidget(sell_list_header); lay.addWidget(self.page_sell_record, 1)
+        return w
+
+    def _filter_past_hold(self, checked):
+        t = self.page_hold_past
+        for r in range(t.rowCount()):
+            s_item = t.item(r, 2); c_item = t.item(r, 3)
+            if s_item and c_item:
+                is_sold = (s_item.text() == "0" and c_item.text() == "0")
+                t.setRowHidden(r, checked and is_sold)
+
+    def _filter_buy_record(self, checked):
+        t = self.page_buy_record
+        for r in range(t.rowCount()):
+            item = t.item(r, 0)
+            if item:
+                cancelable = bool(item.data(Qt.ItemDataRole.UserRole))
+                t.setRowHidden(r, checked and not cancelable)
+
+    def _on_past_hold_header_click(self, col):
+        if col not in (0, 1): return
+        key = "usr" if col == 0 else "codename"
+        if self._past_sort_key == key: self._past_sort_asc = not self._past_sort_asc
+        else: self._past_sort_key = key; self._past_sort_asc = True
+        data = sorted(self.past_hold, key=lambda x: x.get(key, ""), reverse=not self._past_sort_asc)
+        self._refill_past_hold(data)
+        self._filter_past_hold(self._cb_past_hold.isChecked())
+
+    def _refill_past_hold(self, data):
+        t = self.page_hold_past; t.setUpdatesEnabled(False); t.setRowCount(0)
+        for row_data in data:
+            r = t.rowCount(); t.insertRow(r)
+            self._add_item(t, r, 0, row_data["usr"])
+            t.item(r, 0).setData(Qt.ItemDataRole.UserRole, row_data)
+            self._add_item(t, r, 1, row_data["codename"])
+            self._add_item(t, r, 2, str(row_data["sellable"]))
+            self._add_item(t, r, 3, str(row_data["curvol"]))
+            self._add_item(t, r, 4, f'{row_data["value"]/10000:,.2f}')
+            self._add_item(t, r, 5, f'{row_data["cost"]:.2f}')
+            profit = row_data["profit"]
+            pc = "#f44336" if profit > 0 else ("#4caf50" if profit < 0 else "#e0e8f0")
+            self._add_item(t, r, 6, f'{profit:,.2f}', color=pc)
+            _acc = row_data.get("acc_id"); _cod = row_data.get("code","")
+            _lbl = self._sell_toggle_states.get((_acc, _cod),
+                   "关闭卖出" if not row_data.get("off") else "启动卖出")
+            op_btn = QPushButton(_lbl)
+            op_btn.setObjectName("btnCloseSell" if _lbl == "关闭卖出" else "btnStartSell")
+            op_btn.setFixedHeight(22)
+            self._bind_sell_toggle(op_btn, _acc, _cod, row_data)
+            t.setCellWidget(r, 7, self._wrap_widget(op_btn))
+        t.setUpdatesEnabled(True)
+
+    def _on_past_hold_click(self, row, _col):
+        item = self.page_hold_past.item(row, 0)
+        if not item: return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not data: return
+        self._sell_panel.update_stock(data.get("codename",""), data.get("code",""),
+            data.get("uplimit",0.0), data.get("downlimit",0.0),
+            data.get("last_pr",0.0) or data.get("uplimit",0.0))
+
+    def _start_db_refresh(self):
+        try:
+            from data.db_client import make_redis, make_mongo
+            self._r  = make_redis(); self._mc = make_mongo(); self._r.ping()
+            from PyQt6.QtCore import QThread, pyqtSignal
+            outer = self
+            class _Worker(QThread):
+                done = pyqtSignal(list, list, list, list, list)
+                def run(self):
+                    while not self.isInterruptionRequested():
+                        try:
+                            from data.live_data import refresh_orders
+                            self.done.emit(*refresh_orders(outer._r, outer._mc))
+                        except Exception as e:
+                            print(f"[warn] refresh worker: {e}")
+                        self.msleep(5000)
+            self._worker = _Worker()
+            self._worker.done.connect(self._apply_refresh)
+            self._worker.start()
+            print("[OK] RightPanel 定时刷新已启动（5s，后台线程）")
+        except Exception as e:
+            print(f"[warn] RightPanel 数据库连接失败，右侧面板不自动刷新: {e}")
+
+    def _apply_refresh(self, buy, sell, trade, past, asset):
+        self.buy_ordin = buy; self.sell_ordin = sell
+        self.trade_hold = trade; self.past_hold = past
+        self._sell_panel.set_past_hold(past)
+        self.usr_asset = asset
+        self._refill_order_table(self.page_buy_record,  buy,  show_traded=False)
+        self._refill_order_table(self.page_sell_record, sell, show_traded=True)
+        self._refill_hold_table(self.page_hold_today, trade, show_op=False)
+        self._refill_past_hold(past)
+        self._refill_asset_table(self.page_asset, asset)
+        self._filter_buy_record(self._cb_buy_record.isChecked())
+        self._filter_past_hold(self._cb_past_hold.isChecked())
+
+    def _refill_order_table(self, table, data, show_traded):
+        table.setUpdatesEnabled(False); table.setRowCount(0)
+        for row_data in data:
+            r = table.rowCount(); table.insertRow(r)
+            self._add_item(table, r, 0, row_data["usr"])
+            table.item(r, 0).setData(Qt.ItemDataRole.UserRole, row_data.get("cancelable", False))
+            self._add_item(table, r, 1, row_data["codename"])
+            if show_traded:
+                self._add_item(table, r, 2, str(row_data["notradevol"]))
+                self._add_item(table, r, 3, str(row_data.get("total_vol",0)))
+            else:
+                self._add_item(table, r, 2, str(row_data["notradevol"]))
+                self._add_item(table, r, 3, row_data.get("order_time",""))
+            badge = StateBadge(row_data["state"])
+            table.setCellWidget(r, 4, self._wrap_widget(badge))
+            self._add_item(table, r, 5, f'{row_data["price"]:.2f}')
+            self._add_item(table, r, 6, str(row_data["local_id"]))
+            if row_data.get("cancelable"):
+                already_sent = str(row_data.get("local_id", "")) in self._cancelled_order_ids
+                btn = QPushButton("已撤单" if already_sent else "撤单")
+                btn.setObjectName("btnTableCancelSent" if already_sent else "btnTableCancel")
+                btn.setStyleSheet(
+                    "background-color:#1565c0;color:#90caf9;border:none;border-radius:3px;padding:2px 8px;font-size:11px;"
+                    if already_sent else
+                    "background-color:#c0392b;color:white;border:none;border-radius:3px;padding:2px 8px;font-size:11px;"
+                )
+                btn.setFixedHeight(22)
+                self._bind_order_cancel(btn, row_data)
+                table.setCellWidget(r, 7, self._wrap_widget(btn))
+            else:
+                self._add_item(table, r, 7, "-")
+        table.setUpdatesEnabled(True)
+
+    def _refill_hold_table(self, table, data, show_op):
+        table.setUpdatesEnabled(False); table.setRowCount(0)
+        for row_data in data:
+            r = table.rowCount(); table.insertRow(r)
+            self._add_item(table, r, 0, row_data["usr"])
+            table.item(r, 0).setData(Qt.ItemDataRole.UserRole, row_data)
+            self._add_item(table, r, 1, row_data["codename"])
+            self._add_item(table, r, 2, str(row_data["sellable"]))
+            self._add_item(table, r, 3, str(row_data["curvol"]))
+            self._add_item(table, r, 4, f'{row_data["value"]/10000:,.2f}')
+            self._add_item(table, r, 5, f'{row_data["cost"]:.2f}')
+            profit = row_data["profit"]
+            pc = "#f44336" if profit > 0 else ("#4caf50" if profit < 0 else "#e0e8f0")
+            self._add_item(table, r, 6, f'{profit:,.2f}', color=pc)
+            if show_op:
+                _acc = row_data.get("acc_id"); _cod = row_data.get("code","")
+                _lbl = self._sell_toggle_states.get((_acc, _cod),
+                       "关闭卖出" if not row_data.get("off") else "启动卖出")
+                op_btn = QPushButton(_lbl)
+                op_btn.setObjectName("btnCloseSell" if _lbl == "关闭卖出" else "btnStartSell")
+                op_btn.setFixedHeight(22)
+                self._bind_sell_toggle(op_btn, _acc, _cod, row_data)
+                table.setCellWidget(r, 7, self._wrap_widget(op_btn))
+        table.setUpdatesEnabled(True)
+
+    def _refill_asset_table(self, table, data):
+        table.setUpdatesEnabled(False); table.setRowCount(0)
+        for row_data in data:
+            r = table.rowCount(); table.insertRow(r)
+            self._add_item(table, r, 0, row_data["usr"])
+            self._add_item(table, r, 1, str(row_data["avail_asset"]))
+            self._add_item(table, r, 2, str(row_data["avail_fund"]))
+        table.setUpdatesEnabled(True)
+
+    @staticmethod
+    def _ask_white(parent, title, text):
+        msg = QMessageBox(parent)
+        msg.setWindowTitle(title); msg.setText(text)
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        msg.setDefaultButton(QMessageBox.StandardButton.Ok)
+        msg.setStyleSheet("QMessageBox{background-color:white;} QLabel{color:#333;font-size:13px;} QPushButton{background:#f0f0f0;color:#333;border:1px solid #bbb;border-radius:3px;padding:4px 16px;min-width:60px;} QPushButton:hover{background:#e0e0e0;} QPushButton:default{background:#1565c0;color:white;border:none;} QPushButton:default:hover{background:#0d47a1;}")
+        return msg.exec() == QMessageBox.StandardButton.Ok
+
+    @staticmethod
+    def _warn_white(parent, title, text):
+        msg = QMessageBox(parent)
+        msg.setWindowTitle(title); msg.setText(text)
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setStandardButtons(QMessageBox.StandardButton.Ok)
+        msg.setStyleSheet("QMessageBox{background-color:white;} QLabel{color:#333;font-size:13px;} QPushButton{background:#f0f0f0;color:#333;border:1px solid #bbb;border-radius:3px;padding:4px 16px;min-width:60px;} QPushButton:hover{background:#e0e0e0;}")
+        msg.exec()
+
+    def _bind_sell_toggle(self, btn, acc_id, code, row_data=None):
+        panel = self
+        def on_click():
+            starting = btn.text() == "启动卖出"
+            if starting:
+                if row_data and row_data.get("curvol", 0) == 0:
+                    RightPanel._warn_white(btn, "仓位不足",
+                        f"《{row_data.get('codename', code)}》当前仓位为 0，无法启动卖出。")
+                    return
+                from widgets.settings_dialog import load_settings
+                if load_settings().get("confirm_sell", True):
+                    name = row_data.get("codename", code) if row_data else code
+                    if not RightPanel._ask_white(btn, "确认启动卖出",
+                            f"确认对《{name}》启动卖出策略？"):
+                        return
+            closing = btn.text() == "关闭卖出"
+            open_val = 1 if closing else 0
+            sell_type = 1 if closing else 2
+            _send_ctrl({"acc_id": acc_id, "code": code, "strategy": 2, "sell_type": sell_type, "open": open_val})
+            if closing:
+                btn.setText("启动卖出"); btn.setObjectName("btnStartSell")
+                panel._sell_toggle_states[(acc_id, code)] = "启动卖出"
+            else:
+                btn.setText("关闭卖出"); btn.setObjectName("btnCloseSell")
+                panel._sell_toggle_states.pop((acc_id, code), None)
+            btn.style().unpolish(btn); btn.style().polish(btn)
+        btn.clicked.connect(on_click)
+
+    def _bind_order_cancel(self, btn, row_data):
+        acc_id   = row_data.get("acc_id")
+        code     = row_data.get("code", "")
+        order_id = str(row_data.get("local_id", ""))
+        def on_click():
+            if btn.text() == "已撤单":
+                self._cancelled_order_ids.discard(order_id)
+                btn.setText("撤单"); btn.setObjectName("btnTableCancel")
+                btn.setStyleSheet("background-color:#c0392b;color:white;border:none;border-radius:3px;padding:2px 8px;font-size:11px;")
+                return
+            from widgets.settings_dialog import load_settings
+            if load_settings().get("confirm_cancel", True):
+                if not RightPanel._ask_white(btn, "撤单确认", "确认撤单吗？"):
+                    return
+            _send_ctrl({"acc_id": acc_id, "code": code, "strategy": 3, "cancel_type": 2, "open": 1, "order_id": order_id})
+            self._cancelled_order_ids.add(order_id)
+            btn.setText("已撤单"); btn.setObjectName("btnTableCancelSent")
+            btn.setStyleSheet("background-color:#1565c0;color:#90caf9;border:none;border-radius:3px;padding:2px 8px;font-size:11px;")
+        btn.clicked.connect(on_click)
