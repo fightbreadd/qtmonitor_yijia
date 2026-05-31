@@ -93,6 +93,7 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
                         "threshold":         0.0,
                         "usr_vols":          usr_vols,
                         "usr_vols_detail":   usr_vols_detail,
+                        "acc_ids":           list(unique_accts),
                     }
 
                 self.refreshed.emit(result, {})

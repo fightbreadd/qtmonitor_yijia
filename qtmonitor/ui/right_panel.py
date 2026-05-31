@@ -136,10 +136,18 @@ class RightPanel(QWidget):
         t.setColumnWidth(4, 78)
         return t
 
+    @staticmethod
+    def _asset_sort_key(row):
+        name = row.get("usr", "")
+        idx = name.find('（')
+        if idx == -1:
+            idx = name.find('(')
+        return name[:idx].strip() if idx != -1 else name
+
     def _build_asset_table(self):
         headers = ["账号名称","可用资金（万）","总资产（万）"]
         t = self._make_table(headers)
-        for row_data in self.usr_asset:
+        for row_data in sorted(self.usr_asset, key=self._asset_sort_key):
             r = t.rowCount(); t.insertRow(r)
             self._add_item(t, r, 0, row_data["usr"])
             self._add_item(t, r, 1, str(row_data["avail_asset"]))
@@ -362,7 +370,7 @@ class RightPanel(QWidget):
 
     def _refill_asset_table(self, table, data):
         table.setUpdatesEnabled(False); table.setRowCount(0)
-        for row_data in data:
+        for row_data in sorted(data, key=self._asset_sort_key):
             r = table.rowCount(); table.insertRow(r)
             self._add_item(table, r, 0, row_data["usr"])
             self._add_item(table, r, 1, str(row_data["avail_asset"]))

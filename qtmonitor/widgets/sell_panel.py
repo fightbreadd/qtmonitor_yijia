@@ -179,7 +179,7 @@ class SellPanel(QWidget):
         usr  = self._selected_sell_user
         for row in self._past_hold:
             if row.get("code") != code: continue
-            if usr and usr not in row.get("usr", ""): continue
+            if usr and self._base_name(row.get("usr", "")) != usr: continue
             if row.get("curvol", 0) > 0: return True
         return False
 
@@ -206,24 +206,20 @@ class SellPanel(QWidget):
             return
         idx = self._strategy_combo.currentIndex()
         st = self._strategies[idx] if 0 <= idx < len(self._strategies) else {}
-        if self._selected_sell_user:
-            # 卖一单：指定用户
-            acc_id = next((r.get("acc_id") for r in self._past_hold
-                           if r.get("code") == self._current_sell_code
-                           and r.get("usr", "") == self._selected_sell_user
-                           and r.get("curvol", 0) > 0), None)
-            if acc_id is None: return
-            _send_ctrl({"acc_id": acc_id, "code": self._current_sell_code,
-                "strategy": 2, "sell_type": 2, "open": 1, "stype": st.get("type",""),
-                **self._build_params(st.get("type",""))})
-        else:
-            # 全部卖：发一条不含 acc_id 的消息，后端处理所有账户
-            if not any(r.get("code") == self._current_sell_code and r.get("curvol", 0) > 0
-                       for r in self._past_hold):
-                return
-            _send_ctrl({"code": self._current_sell_code,
-                "strategy": 2, "sell_type": 2, "open": 1, "stype": st.get("type",""),
-                **self._build_params(st.get("type",""))})
+        sent = False
+        for row in self._past_hold:
+            if row.get("code") != self._current_sell_code: continue
+            if row.get("curvol", 0) <= 0: continue
+            if self._selected_sell_user and self._base_name(row.get("usr", "")) != self._selected_sell_user:
+                continue
+            aid = row.get("acc_id")
+            if aid is not None:
+                _send_ctrl({"acc_id": aid, "code": self._current_sell_code,
+                    "strategy": 2, "sell_type": 2, "open": 1, "stype": st.get("type",""),
+                    **self._build_params(st.get("type",""))})
+                sent = True
+        if not sent:
+            return
 
     def _on_manual_sell(self):
         if not self._check_position_ok():
@@ -235,28 +231,22 @@ class SellPanel(QWidget):
             return
         idx = self._strategy_combo.currentIndex()
         st = self._strategies[idx] if 0 <= idx < len(self._strategies) else {}
-        if self._selected_sell_user:
-            # 卖一单：指定用户
-            acc_id = next((r.get("acc_id") for r in self._past_hold
-                           if r.get("code") == self._current_sell_code
-                           and r.get("usr", "") == self._selected_sell_user
-                           and r.get("curvol", 0) > 0), None)
-            if acc_id is None: return
-            _send_ctrl({"acc_id": acc_id, "code": self._current_sell_code,
-                "strategy": 2, "sell_type": 2, "open": 1, "manual": 1, "stype": st.get("type",""),
-                **self._build_params(st.get("type","")),
-                "qty": self._sb_qty.value() if self._rb_qty.isChecked() else 0,
-                "pos_pct": self._sb_pos.value() if self._rb_pos.isChecked() else 0})
-        else:
-            # 全部卖：发一条不含 acc_id 的消息，后端处理所有账户
-            if not any(r.get("code") == self._current_sell_code and r.get("curvol", 0) > 0
-                       for r in self._past_hold):
-                return
-            _send_ctrl({"code": self._current_sell_code,
-                "strategy": 2, "sell_type": 2, "open": 1, "manual": 1, "stype": st.get("type",""),
-                **self._build_params(st.get("type","")),
-                "qty": self._sb_qty.value() if self._rb_qty.isChecked() else 0,
-                "pos_pct": self._sb_pos.value() if self._rb_pos.isChecked() else 0})
+        sent = False
+        for row in self._past_hold:
+            if row.get("code") != self._current_sell_code: continue
+            if row.get("curvol", 0) <= 0: continue
+            if self._selected_sell_user and self._base_name(row.get("usr", "")) != self._selected_sell_user:
+                continue
+            aid = row.get("acc_id")
+            if aid is not None:
+                _send_ctrl({"acc_id": aid, "code": self._current_sell_code,
+                    "strategy": 2, "sell_type": 2, "open": 1, "manual": 1, "stype": st.get("type",""),
+                    **self._build_params(st.get("type","")),
+                    "qty": self._sb_qty.value() if self._rb_qty.isChecked() else 0,
+                    "pos_pct": self._sb_pos.value() if self._rb_pos.isChecked() else 0})
+                sent = True
+        if not sent:
+            return
 
     def update_stock(self, name, code, uplimit, downlimit, current):
         if code != self._current_sell_code:
@@ -275,21 +265,21 @@ class SellPanel(QWidget):
         self._past_hold = past_hold
 
     def _on_sell_user_btn_click(self):
-        users = []
-        seen  = set()
+        base_names = []
+        seen = set()
         for row in self._past_hold:
             if row.get("code") == self._current_sell_code:
-                usr = row.get("usr", "")
-                if usr and usr not in seen:
-                    seen.add(usr); users.append(usr)
+                base = self._base_name(row.get("usr", ""))
+                if base and base not in seen:
+                    seen.add(base); base_names.append(base)
         menu = QMenu(self)
         menu.setStyleSheet("QMenu{background:#1e3a5f;color:#e0e8f0;border:1px solid #2a4060;}"
                            "QMenu::item:selected{background:#2a5080;}QMenu::item{padding:4px 20px;}")
         menu.addAction("全部").triggered.connect(lambda: self._select_sell_user(None))
-        if users:
+        if base_names:
             menu.addSeparator()
-            for usr in users:
-                menu.addAction(usr).triggered.connect(lambda checked, u=usr: self._select_sell_user(u))
+            for base in base_names:
+                menu.addAction(base).triggered.connect(lambda checked, u=base: self._select_sell_user(u))
         menu.exec(self._sell_user_btn.mapToGlobal(self._sell_user_btn.rect().bottomLeft()))
 
     def _select_sell_user(self, usr):
@@ -318,3 +308,10 @@ class SellPanel(QWidget):
         lbl = QLabel(text)
         lbl.setStyleSheet("color:#8aa0b8;font-size:12px;")
         return lbl
+
+    @staticmethod
+    def _base_name(usr):
+        idx = usr.find('（')  # full-width (
+        if idx == -1:
+            idx = usr.find('(')
+        return usr[:idx].strip() if idx != -1 else usr

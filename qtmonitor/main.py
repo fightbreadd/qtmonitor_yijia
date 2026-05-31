@@ -1,6 +1,8 @@
 import sys
 import os
 
+from utils.resource_path import resource_path
+
 sys.path.insert(0, os.path.dirname(__file__))
 
 from PyQt6.QtWidgets import QApplication
@@ -38,7 +40,7 @@ def main():
     font_name = next((f for f in preferred if f in available), "sans-serif")
     app.setFont(QFont(font_name, 12))
 
-    qss_path = os.path.join(os.path.dirname(__file__), "styles", "dark_theme.qss")
+    qss_path = resource_path("styles/dark_theme.qss")
     app.setStyleSheet(load_stylesheet(qss_path))
 
     win = MainWindow(

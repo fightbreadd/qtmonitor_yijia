@@ -4,8 +4,9 @@ from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QSpinBox, QScrollArea, QWidget, QFrame, QMenu
 )
 from PyQt6.QtCore import Qt, pyqtSignal
+from utils.resource_path import app_dir
 
-_SETTINGS_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "settings.json")
+_SETTINGS_FILE = os.path.join(app_dir(), "settings.json")
 
 SELL_STRATEGY_TYPES = ["定时定量", "定时定比例卖出", "低买一量", "委卖跟单", "封单下降比例"]
 

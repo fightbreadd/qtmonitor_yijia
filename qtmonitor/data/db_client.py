@@ -1,9 +1,9 @@
 import os
 import redis
 from pymongo import MongoClient
+from utils.resource_path import resource_path
 
-_BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_SSL  = os.path.join(_BASE, 'ssl')
+_SSL  = resource_path('ssl')
 
 def make_redis() -> redis.Redis:  # db=1：行情数据（tick snapshot / stream）
     return redis.Redis(

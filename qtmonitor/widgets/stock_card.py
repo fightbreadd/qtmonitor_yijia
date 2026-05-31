@@ -34,6 +34,7 @@ class StockCard(QWidget):
         self._badge_layout   = None
         self._ever_matched   = set()
         self._holo_dlg       = None
+        self._acc_ids        = []
         self._build()
 
     # ── 高亮计算 ───────────────────────────────────────────────────────────
@@ -221,6 +222,7 @@ class StockCard(QWidget):
         # ── 矩阵表格 (五十档) ──────────────────────────────────
         self._usr_vols_detail = self.data.get('usr_vols_detail', {})
         self._usr_vols        = self.data.get('usr_vols', set())
+        self._acc_ids = list(self.data.get('acc_ids', []))
         self._rebuild_usr_badges()
 
         list50 = self.data.get('List50', [])
@@ -262,6 +264,8 @@ class StockCard(QWidget):
     def update_cancelable_data(self, data: dict):  # CancelWorker 每 2s 推送；重建用户 badge 并重算高亮，与最新订单保持同步
         self._usr_vols        = data.get('usr_vols', set())
         self._usr_vols_detail = data.get('usr_vols_detail', {})
+        if 'acc_ids' in data:
+            self._acc_ids = list(data['acc_ids'])
         self._rebuild_usr_badges()
 
         self._recalc_remaining()
@@ -316,7 +320,11 @@ class StockCard(QWidget):
             msg.setDefaultButton(QMessageBox.StandardButton.Ok)
             msg.setStyleSheet("QMessageBox{background-color:white;} QLabel{color:#333;font-size:13px;} QPushButton{background:#f0f0f0;color:#333;border:1px solid #bbb;border-radius:3px;padding:4px 16px;min-width:60px;} QPushButton:hover{background:#e0e0e0;} QPushButton:default{background:#1565c0;color:white;border:none;} QPushButton:default:hover{background:#0d47a1;}")
             if msg.exec() == QMessageBox.StandardButton.Ok:
-                _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'open': 1})
+                if self._acc_ids:
+                    for aid in self._acc_ids:
+                        _send_ctrl({'acc_id': aid, 'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'open': 1})
+                else:
+                    _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'open': 1})
 
         btn.clicked.connect(on_click)
 

@@ -3,11 +3,12 @@ import logging
 import os
 import socket
 from datetime import datetime
+from utils.resource_path import app_dir
 
 _r_ctrl = None
 
 # ── 日志配置 ────────────────────────────────────────────────────
-_LOG_DIR  = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'logs')
+_LOG_DIR  = os.path.join(app_dir(), 'logs')
 _LOG_PATH = os.path.join(_LOG_DIR, 'ctrl.log')
 os.makedirs(_LOG_DIR, exist_ok=True)
 
@@ -45,6 +46,7 @@ def send(payload: dict, key: str = 'ctrl:trade:switch'):  # 发指令到 Redis �
     ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
     try:
         _get().lpush(key, json.dumps(payload, ensure_ascii=False))
+        _get().expire(key, 43200)  # 12h TTL
         line = f'{ts} | ip={_LOCAL_IP} | {json.dumps(payload, ensure_ascii=False)}'
         _logger.info(line)
         print(f'[ctrl] {line}')

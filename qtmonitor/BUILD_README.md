@@ -1,0 +1,89 @@
+# qtmonitor Windows 打包说明
+
+## 环境要求
+
+- Windows 10 / Windows 11
+- Python 3.10 或更高版本
+- 建议安装 [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（某些依赖需要编译）
+
+## 打包步骤
+
+### 方法一：双击运行（最简单）
+
+1. 将项目文件夹复制到 Windows 电脑
+2. 双击运行 `build.bat`
+3. 等待打包完成
+4. 在 `dist\qtmonitor\` 目录下找到 `qtmonitor.exe`
+
+### 方法二：PowerShell（推荐）
+
+```powershell
+# 进入项目目录
+cd qtmonitor
+
+# 执行打包脚本
+.\build.ps1
+```
+
+### 方法三：命令行手动打包
+
+```powershell
+# 1. 安装 PyInstaller
+pip install pyinstaller
+
+# 2. 安装项目依赖（如有 requirements.txt）
+pip install -r requirements.txt
+
+# 3. 执行打包
+pyinstaller qtmonitor.spec --clean
+
+# 4. 打包完成后，exe 位于 dist\qtmonitor\qtmonitor.exe
+```
+
+## 打包配置说明
+
+### 单文件模式 vs 单目录模式
+
+当前 `qtmonitor.spec` 默认使用**单文件模式**（只有一个 `qtmonitor.exe`）：
+- 优点：只有一个文件，方便分发
+- 缺点：启动时稍慢（需要解压到临时目录）
+
+如需切换到**单目录模式**（一个文件夹，内含 exe 和依赖）：
+1. 打开 `qtmonitor.spec`
+2. 注释掉"方案二"（单文件）的 `EXE` 块
+3. 取消注释"方案一"（单目录）的 `EXE` 块
+4. 重新运行打包命令
+
+### 包含的资源文件
+
+打包时自动包含以下文件/目录：
+
+| 路径 | 说明 |
+|------|------|
+| `styles/` | 界面样式表（dark_theme.qss） |
+| `ssl/` | Redis SSL 证书（ca.crt, redis.crt, redis.key） |
+| `settings.json` | 默认配置文件 |
+| `data/`, `ui/`, `widgets/`, `utils/` | Python 源码模块 |
+
+### 用户数据目录
+
+打包后的 exe 运行时：
+- **配置文件** (`settings.json`) 和 **日志** (`logs/`) 会存放在 **exe 所在目录**
+- 这样用户可以自由修改配置，且不会在系统临时目录中丢失数据
+
+## 常见问题
+
+### Q: 打包后运行报错 "找不到 PyQt6"？
+A: 确保在 Windows 上先执行 `pip install PyQt6 pymongo redis pandas numpy akshare curl_cffi cryptography`
+
+### Q: 打包后 SSL 连接失败？
+A: `ssl/` 目录下的证书文件已打包进 exe 内部。如果手动移动 exe，确保证书已正确嵌入。如使用单目录模式，证书会作为独立文件存在于 `dist/qtmonitor/ssl/` 中。
+
+### Q: 如何减小 exe 体积？
+A: 在 `qtmonitor.spec` 的 `excludes` 列表中继续添加不需要的包。当前已排除 `matplotlib`, `tkinter`, `unittest` 等。
+
+### Q: 杀毒软件报毒？
+A: PyInstaller 打包的 exe 有时会被误报。可尝试：
+- 使用 `--onefile` 换成 `--onedir` 模式
+- 对 exe 进行代码签名
+- 将输出目录加入杀毒软件白名单
