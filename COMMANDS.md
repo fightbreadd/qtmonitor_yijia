@@ -55,3 +55,16 @@ ssh -L 5900:localhost:5900 mg_ubt24
 
 # 然后用 VNC 客户端连接 localhost:5900
 ```
+
+
+# 1. 进入目录
+cd /home/mgadmin/qtmonitor
+
+# 2. 关闭旧进程
+pkill -f "python.*main.py"
+
+# 3. 确认已关闭
+ps aux | grep "main.py" | grep -v grep
+
+# 4. 重新启动（后台运行，日志输出到 /tmp/qtmonitor.log）
+DISPLAY=:99 ./venv/bin/python main.py &> /tmp/qtmonitor.log &

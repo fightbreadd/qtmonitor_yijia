@@ -1,7 +1,7 @@
 import json
 import datetime
 from collections import defaultdict
-from .db_client import make_redis, make_mongo
+from .db_client import make_redis, make_mongo, make_redis_ctrl
 
 _ORDER_STATE = {0: "未知", 1: "已报", 2: "部分成交", 3: "全部成交", 4: "部成部撤", 5: "已撤单", 6: "拒绝"}
 _MARKET_CN   = {1: "沪市", 2: "深市"}
@@ -25,7 +25,7 @@ _STATIC = {
 
 
 def _usr(name, market):
-    return f"{name}（{_MARKET_CN.get(market, '')}）"
+    return f"{name}({_MARKET_CN.get(market, '')})"
 
 
 def _last_pr(r, code, market=None):
@@ -92,9 +92,74 @@ def _build_order_row(d, stocks, acct_name_fn):  # load_all 和 refresh_orders �
     }
 
 
-def _build_positions(ust, r, stocks, sell_status, acct_name_fn):  # 返回 (trade_hold, past_hold)，两个调用者共用同一套查询逻辑
+def _load_sell_status(ust):
+    status_map = {d['code']: d.get('status', 0)
+                  for d in ust['user_sell_task'].find({'status': 1})}
+    try:
+        r_ctrl = make_redis_ctrl()
+        for key in r_ctrl.scan_iter('op:status:*', count=500):
+            raw = r_ctrl.get(key)
+            if not raw:
+                continue
+            key_text = key.decode('utf-8') if isinstance(key, bytes) else str(key)
+            payload = json.loads(raw)
+            if key_text.startswith('op:status:2:'):
+                code = key_text.rsplit(':', 1)[-1]
+                if isinstance(payload, dict) and 'status' not in payload:
+                    for account, status in payload.items():
+                        status_map[(account, code)] = status
+                    continue
+            if not isinstance(payload, dict) or payload.get('strategy') != 2:
+                continue
+            code = payload.get('code') or key_text.split(':')[-1].split('_')[-1]
+            acc_id = payload.get('acc_id')
+            account = payload.get('account') or payload.get('account_name') or payload.get('usr')
+            if code and account not in (None, ''):
+                status_map[(account, code)] = payload.get('status', 0)
+            if code and acc_id not in (None, ''):
+                status_map[(acc_id, code)] = payload.get('status', 0)
+            elif code:
+                status_map[code] = payload.get('status', 0)
+    except Exception as e:
+        print(f'[warn] load sell status from Redis failed: {e}')
+    return status_map
+
+
+def _status_is_off(status):
+    return status in (0, '0', False, None, 'off', 'closed')
+
+
+def _sell_off(sell_status, acc_id, code, account=None):
+    status = sell_status.get((account, code)) if account else None
+    if status is None:
+        status = sell_status.get((acc_id, code))
+    if status is None and acc_id not in (None, ''):
+        status = sell_status.get((str(acc_id), code))
+    if status is None:
+        status = sell_status.get(code, 0)
+    return _status_is_off(status)
+
+
+def _build_positions(ust, r, stocks, sell_status, acct_name_fn, today_buy_codes=None):  # 返回 (trade_hold, past_hold)，两个调用者共用同一套查询逻辑
+    if today_buy_codes is None:
+        today = datetime.date.today()
+        today_buy_codes = set()
+        for o in ust['userorder'].find({'side': 1}):
+            ts = o.get('order_time')
+            is_today = False
+            if isinstance(ts, datetime.datetime):
+                is_today = (ts.date() == today)
+            elif isinstance(ts, str):
+                if ' ' in ts:
+                    is_today = ts.startswith(str(today))
+                else:
+                    is_today = True
+            if is_today:
+                today_buy_codes.add((o.get('account_id'), o.get('code')))
+
     trade_hold = []
-    for d in ust['userposition'].find({'init_vol': 0, 'cur_vol': {'$gt': 0}}):
+    past_hold = []
+    for d in ust['userposition'].find({'cur_vol': {'$gt': 0}}):
         code = d['code']
         market = d.get('market', 2)
         last   = _last_pr(r, code, market)
@@ -102,8 +167,9 @@ def _build_positions(ust, r, stocks, sell_status, acct_name_fn):  # 返回 (trad
         cost_pr, trade_amt = d.get('cost_pr', 0.0), d.get('trade_amt', 0.0)
         last_pr  = last if last else cost_pr
         sold_vol = max(init_vol - cur_vol, 0)
-        trade_hold.append({
-            'usr':      _usr(acct_name_fn(d['account_id']), market),
+        account_id = d.get('account_id')
+        row = {
+            'usr':      _usr(acct_name_fn(account_id), market),
             'code':     code,
             'codename': stocks.get(code, {}).get('name', code),
             'sellable': d.get('sellable_vol', 0),
@@ -111,34 +177,19 @@ def _build_positions(ust, r, stocks, sell_status, acct_name_fn):  # 返回 (trad
             'value':    round(cur_vol * last_pr, 2),
             'cost':     round(cost_pr, 2),
             'profit':   round(cur_vol * (last_pr - cost_pr) + (trade_amt - cost_pr * sold_vol), 2),
-            'off':      (sell_status.get(code, 0) == 0),
-        })
-
-    past_hold = []
-    for d in ust['userposition'].find({'init_vol': {'$gt': 0}}):
-        code = d['code']
-        market = d.get('market', 2)
-        last   = _last_pr(r, code, market)
-        info   = stocks.get(code, {})
-        cur_vol, init_vol = d.get('cur_vol', 0), d.get('init_vol', 0)
-        cost_pr, trade_amt = d.get('cost_pr', 0.0), d.get('trade_amt', 0.0)
-        last_pr  = last if last else cost_pr
-        sold_vol = max(init_vol - cur_vol, 0)
-        past_hold.append({
-            'acc_id':    d['account_id'],
-            'usr':       _usr(acct_name_fn(d['account_id']), market),
-            'code':      code,
-            'codename':  stocks.get(code, {}).get('name', code),
-            'sellable':  d.get('sellable_vol', 0),
-            'curvol':    cur_vol,
-            'value':     round(cur_vol * last_pr, 2),
-            'cost':      round(cost_pr, 2),
-            'profit':    round(cur_vol * (last_pr - cost_pr) + (trade_amt - cost_pr * sold_vol), 2),
-            'off':       (sell_status.get(code, 0) == 0),
-            'uplimit':   info.get('uplimit_pr', 0.0),
-            'downlimit': info.get('downlimit_pr', 0.0),
-            'last_pr':   last_pr,
-        })
+            'off':      _sell_off(sell_status, account_id, code, acct_name_fn(account_id)),
+        }
+        is_today_buy = (account_id, code) in today_buy_codes
+        if init_vol == 0 or is_today_buy:
+            trade_hold.append(row)
+        if init_vol > 0:
+            past_hold.append({
+                **row,
+                'acc_id':    account_id,
+                'uplimit':   stocks.get(code, {}).get('uplimit_pr', 0.0),
+                'downlimit': stocks.get(code, {}).get('downlimit_pr', 0.0),
+                'last_pr':   last_pr,
+            })
 
     return trade_hold, past_hold
 
@@ -157,8 +208,7 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
     def _acct_name(account_id):
         return accounts.get(account_id) or custom_users.get(account_id) or f"账号{account_id}"
 
-    sell_status = {d['code']: d.get('status', 0)
-                   for d in ust['user_sell_task'].find({'status': 1})}
+    sell_status = _load_sell_status(ust)
 
     asset_list = list(ust['userasset'].find())
     asset_map  = {d['account_id']: d for d in asset_list}
@@ -215,7 +265,8 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
             'threshold':         0.0,
         }
 
-    TRADE_HOLD, PAST_HOLD = _build_positions(ust, r, stocks, sell_status, _acct_name)
+    today_buy_codes = set((o.get('account_id'), o.get('code')) for o in buy_orders_all)
+    TRADE_HOLD, PAST_HOLD = _build_positions(ust, r, stocks, sell_status, _acct_name, today_buy_codes)
 
     USR_ASSET = []
     for d in asset_list:
@@ -226,14 +277,15 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
         name = accounts.get(aid, f'账号{aid}')
         mkt_str = '沪市' if market == 1 else '深市'
         USR_ASSET.append({
-            'usr':         f'{name}（{mkt_str}）',
+            'usr':         f'{name}({mkt_str})',
             'avail_asset': round(d.get('useable_amt', 0) / 10000, 2),
             'avail_fund':  round(d.get('total_amt',   0) / 10000, 2),
         })
 
     def _orders(side):
+        source = buy_orders_all if side == 1 else ust['userorder'].find({'side': side})
         result = [_build_order_row(d, stocks, _acct_name)
-                  for d in ust['userorder'].find({'side': side})
+                  for d in source
                   if d.get('code', '') not in _TEST_CODES]
         result.sort(key=lambda x: x['order_time'], reverse=True)
         return result
@@ -282,12 +334,15 @@ def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用�
         return accounts.get(aid) or custom_users.get(aid) or f'账号{aid}'
 
     asset_list  = list(ust['userasset'].find())
-    sell_status = {d['code']: d.get('status', 0)
-                   for d in ust['user_sell_task'].find({'status': 1})}
+    sell_status = _load_sell_status(ust)
+
+    buy_orders_all = list(ust['userorder'].find({'side': 1}))
+    today_buy_codes = set((o.get('account_id'), o.get('code')) for o in buy_orders_all)
 
     def _orders(side):
+        source = buy_orders_all if side == 1 else ust['userorder'].find({'side': side})
         result = [_build_order_row(d, stocks, _acct_name)
-                  for d in ust['userorder'].find({'side': side})
+                  for d in source
                   if d.get('code', '') not in _TEST_CODES]
         result.sort(key=lambda x: x['order_time'], reverse=True)
         return result
@@ -295,7 +350,7 @@ def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用�
     buy_ordin  = _orders(1)
     sell_ordin = _orders(2)
 
-    trade_hold, past_hold = _build_positions(ust, r, stocks, sell_status, _acct_name)
+    trade_hold, past_hold = _build_positions(ust, r, stocks, sell_status, _acct_name, today_buy_codes)
 
     usr_asset = []
     for d in asset_list:
@@ -306,7 +361,7 @@ def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用�
         name = accounts.get(aid, f'账号{aid}')
         mkt_str = '沪市' if market == 1 else '深市'
         usr_asset.append({
-            'usr':         f'{name}（{mkt_str}）',
+            'usr':         f'{name}({mkt_str})',
             'avail_asset': round(d.get('useable_amt', 0) / 10000, 2),
             'avail_fund':  round(d.get('total_amt',   0) / 10000, 2),
         })

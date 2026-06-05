@@ -21,7 +21,7 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        bar, btn_settings = self._build_title_bar()
+        bar = self._build_title_bar()
         root.addWidget(bar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -38,7 +38,9 @@ class MainWindow(QMainWindow):
 
         root.addWidget(splitter, 1)
 
-        btn_settings.clicked.connect(self._open_settings)
+    def _refresh_ui(self):
+        self._left.manual_refresh()
+        self._right.manual_refresh()
 
     def closeEvent(self, event):
         for attr in ('_stream_worker', '_cancel_worker'):
@@ -75,12 +77,18 @@ class MainWindow(QMainWindow):
         btn_settings.setFixedSize(32, 32)
         btn_settings.setToolTip("交易默认设置")
 
+        btn_refresh = QPushButton("刷新")
+        btn_refresh.setObjectName("titleBtn")
+        btn_refresh.setFixedSize(50, 32)
+        btn_refresh.setToolTip("刷新界面数据")
+
         btn_user = QPushButton("👤")
         btn_user.setObjectName("titleBtn")
         btn_user.setFixedSize(32, 32)
 
         lay.addWidget(title)
         lay.addWidget(btn_settings)
+        lay.addWidget(btn_refresh)
         lay.addWidget(btn_user)
         lay.addStretch()
 
@@ -103,10 +111,13 @@ class MainWindow(QMainWindow):
         lay.addWidget(btn_max)
         lay.addWidget(btn_close)
 
+        btn_settings.clicked.connect(self._open_settings)
+        btn_refresh.clicked.connect(self._refresh_ui)
+
         bar.mousePressEvent   = self._title_press
         bar.mouseMoveEvent    = self._title_move
         bar.mouseReleaseEvent = self._title_release
-        return bar, btn_settings
+        return bar
 
     def _toggle_max(self):
         if self.isMaximized():

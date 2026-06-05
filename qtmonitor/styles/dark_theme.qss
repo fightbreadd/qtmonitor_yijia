@@ -91,7 +91,20 @@ QComboBox::drop-down { border: none; width: 14px; }
 QComboBox QAbstractItemView { background-color: #1e3044; border: 1px solid #3a5a7a; selection-background-color: #1565c0; color: #e0e8f0; }
 QDoubleSpinBox, QSpinBox { background-color: #253a50; color: #e0e8f0; border: 1px solid #3a5a7a; border-radius: 3px; padding: 2px 4px; }
 QDoubleSpinBox::up-button, QSpinBox::up-button,
-QDoubleSpinBox::down-button, QSpinBox::down-button { background-color: #2a4060; border: none; width: 14px; }
+QDoubleSpinBox::down-button, QSpinBox::down-button { background-color: #7a9ab8; border: none; border-radius: 2px; width: 16px; }
+QDoubleSpinBox::up-button:hover, QSpinBox::up-button:hover,
+QDoubleSpinBox::down-button:hover, QSpinBox::down-button:hover { background-color: #9ab8d0; }
+
+QDoubleSpinBox::up-arrow, QSpinBox::up-arrow {
+    image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAICAYAAADA+m62AAAALElEQVR4nGNgoARIqJr+RxdjwqUIXTETNkXY+Bgm4gJwhdjchSzOiE8RWQAAmuwLkl7Sg7cAAAAASUVORK5CYII=);
+    width: 10px;
+    height: 8px;
+}
+QDoubleSpinBox::down-arrow, QSpinBox::down-arrow {
+    image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAICAYAAADA+m62AAAAO0lEQVR4nGNgIBIwMjAwMEiomv4npJCJgYGB4cXt04z4FL24fZqRCZmDSxHcRGIAikJ0Uwk5iSjP4QQAGFgSRuzDO/oAAAAASUVORK5CYII=);
+    width: 10px;
+    height: 8px;
+}
 
 QRadioButton { color: #b0c4d8; spacing: 4px; }
 QRadioButton::indicator { width: 12px; height: 12px; border-radius: 6px; border: 1px solid #4a7aaa; background-color: #1a2a3a; }
@@ -99,8 +112,10 @@ QRadioButton::indicator:checked { background-color: #2196f3; border-color: #2196
 
 #btnAutoSell   { background-color: #1565c0; color: white; border: none; border-radius: 4px; padding: 6px 20px; font-size: 13px; font-weight: bold; min-width: 80px; }
 #btnAutoSell:hover { background-color: #1976d2; }
+#btnAutoSell[closing="true"] { color: #ff5252; }
 #btnManualSell { background-color: transparent; color: #2196f3; border: 1px solid #2196f3; border-radius: 4px; padding: 6px 20px; font-size: 13px; min-width: 80px; }
 #btnManualSell:hover { background-color: #1a3a6a; }
+#btnManualSell[closing="true"] { color: #ff5252; }
 
 #stateAll     { background-color: #2e7d32; color: white; border-radius: 3px; padding: 1px 6px; font-size: 11px; }
 #stateReport  { background-color: #1565c0; color: white; border-radius: 3px; padding: 1px 6px; font-size: 11px; }
@@ -113,10 +128,10 @@ QRadioButton::indicator:checked { background-color: #2196f3; border-color: #2196
 #btnTableCancel:hover { background-color: #e53935; }
 #btnTableCancelSent { background-color: #1565c0; color: white; border: none; border-radius: 3px; padding: 2px 8px; font-size: 11px; }
 #btnTableCancelSent:disabled { background-color: #1565c0; color: #90caf9; border: none; border-radius: 3px; padding: 2px 8px; font-size: 11px; }
-#btnCloseSell   { background-color: transparent; color: #ef9a9a; border: 1px solid #ef9a9a; border-radius: 3px; padding: 2px 8px; font-size: 11px; }
-#btnCloseSell:hover { background-color: #4a1a1a; }
-#btnStartSell   { background-color: transparent; color: #42a5f5; border: 1px solid #42a5f5; border-radius: 3px; padding: 2px 8px; font-size: 11px; }
-#btnStartSell:hover { background-color: #0d2044; }
+#btnCloseSell   { background-color: #c0392b; color: white; border: none; border-radius: 3px; padding: 3px 10px; font-size: 12px; }
+#btnCloseSell:hover { background-color: #e53935; }
+#btnStartSell   { background-color: #0d6efd; color: white; border: none; border-radius: 3px; padding: 3px 10px; font-size: 12px; }
+#btnStartSell:hover { background-color: #1976d2; }
 
 QScrollBar:vertical { background-color: #182535; width: 8px; border: none; }
 QScrollBar::handle:vertical { background-color: #2a4060; border-radius: 4px; min-height: 20px; }

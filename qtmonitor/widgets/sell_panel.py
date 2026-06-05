@@ -2,8 +2,8 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QComboBox, QDoubleSpinBox, QSpinBox,
                              QRadioButton, QAbstractSpinBox, QMenu, QMessageBox,
                              QButtonGroup)
-from PyQt6.QtCore import Qt
-from data.ctrl import send as _send_ctrl
+from PyQt6.QtCore import Qt, QEvent
+from data.ctrl import send as _send_ctrl, set_status as _set_status
 
 
 class SellPanel(QWidget):
@@ -15,8 +15,16 @@ class SellPanel(QWidget):
         self._current_sell_code  = sell_stock.get("code", "")
         self._selected_sell_user = None
         self._strategies = []
+        self._uplimit   = sell_stock.get("uplimit", 9999.0)
+        self._downlimit = sell_stock.get("downlimit", 0.0)
         self._build()
         self._refresh_strategies_from_settings()
+        self._auto_sell_active = False
+        self._manual_sell_active = False
+        self._auto_sell_accounts = {}
+        self._manual_sell_accounts = {}
+        self._last_auto_stype = ""
+        self._last_manual_stype = ""
 
     def _build(self):
         lay = QVBoxLayout(self)
@@ -86,10 +94,10 @@ class SellPanel(QWidget):
         r2lay.addWidget(self._sb_ms)
         r2lay.addWidget(self._lbl_ms_unit)
         r2lay.addStretch()
-        btn_auto = QPushButton("自动卖")
-        btn_auto.setObjectName("btnAutoSell")
-        btn_auto.setFixedWidth(88)
-        btn_auto.clicked.connect(self._on_auto_sell)
+        self._btn_auto = QPushButton("自动卖")
+        self._btn_auto.setObjectName("btnAutoSell")
+        self._btn_auto.setFixedWidth(88)
+        self._btn_auto.clicked.connect(self._on_auto_sell)
 
         row3 = QWidget()
         r3lay = QHBoxLayout(row3)
@@ -105,10 +113,10 @@ class SellPanel(QWidget):
         r3lay.addWidget(rb_pos); r3lay.addWidget(self._sb_pos); r3lay.addWidget(self._lbl("%"))
         r3lay.addStretch()
         self._rb_qty = rb_qty; self._rb_pos = rb_pos
-        btn_manual = QPushButton("手动卖")
-        btn_manual.setObjectName("btnManualSell")
-        btn_manual.setFixedWidth(88)
-        btn_manual.clicked.connect(self._on_manual_sell)
+        self._btn_manual = QPushButton("手动卖")
+        self._btn_manual.setObjectName("btnManualSell")
+        self._btn_manual.setFixedWidth(88)
+        self._btn_manual.clicked.connect(self._on_manual_sell)
 
         row4 = QWidget()
         r4lay = QHBoxLayout(row4)
@@ -118,16 +126,19 @@ class SellPanel(QWidget):
         _down = self._sell_stock.get("downlimit", 0.0)
         _up   = self._sell_stock.get("uplimit", 9999.0)
         self._sell_sb_fix = QDoubleSpinBox()
-        self._sell_sb_fix.setRange(_down, _up); self._sell_sb_fix.setValue(_up); self._sell_sb_fix.setDecimals(2)
+        self._sell_sb_fix.setRange(0, 99999)
+        self._sell_sb_fix.setValue(_up)
+        self._sell_sb_fix.setDecimals(2)
         self._sell_sb_fix.setFixedWidth(90)
         self._sell_sb_fix.setToolTip(f"涨停: {_up:.2f}  |  跌停: {_down:.2f}")
         self._sell_sb_fix.setCorrectionMode(QAbstractSpinBox.CorrectionMode.CorrectToNearestValue)
+        self._sell_sb_fix.installEventFilter(self)
         r4lay.addWidget(self._sell_sb_fix); r4lay.addStretch()
 
         btn_col = QWidget()
         bclay = QVBoxLayout(btn_col)
         bclay.setContentsMargins(0, 0, 0, 0); bclay.setSpacing(8)
-        bclay.addWidget(btn_auto); bclay.addWidget(btn_manual); bclay.addStretch()
+        bclay.addWidget(self._btn_auto); bclay.addWidget(self._btn_manual); bclay.addStretch()
 
         form_row = QWidget()
         flayout = QHBoxLayout(form_row)
@@ -197,6 +208,26 @@ class SellPanel(QWidget):
         return msg.exec() == QMessageBox.StandardButton.Ok
 
     def _on_auto_sell(self):
+        code = self._current_sell_code
+        if not code:
+            return
+        if self._auto_sell_active:
+            # 取消自动卖
+            for aid, account in self._auto_sell_accounts.items():
+                _send_ctrl({"acc_id": aid, "code": code,
+                    "strategy": 2, "sell_type": 1, "open": 0,
+                    "stype": self._last_auto_stype})
+                _set_status(
+                    code=code, status=0, acc_id=aid,
+                    account=account, strategy=2,
+                    sell_type=1, action_type="cancel_auto_sell",
+                    source="sell_panel", stype=self._last_auto_stype
+                )
+            self._auto_sell_active = False
+            self._auto_sell_accounts.clear()
+            self._last_auto_stype = ""
+            self._btn_auto.setText("自动卖")
+            return
         if not self._check_position_ok():
             msg = QMessageBox(self); msg.setWindowTitle("仓位不足")
             msg.setText(f"《{self._sell_name_lbl.text()}》当前仓位为 0，无法卖出。")
@@ -207,21 +238,57 @@ class SellPanel(QWidget):
         idx = self._strategy_combo.currentIndex()
         st = self._strategies[idx] if 0 <= idx < len(self._strategies) else {}
         sent = False
+        accounts = {}
         for row in self._past_hold:
-            if row.get("code") != self._current_sell_code: continue
+            if row.get("code") != code: continue
             if row.get("curvol", 0) <= 0: continue
             if self._selected_sell_user and self._base_name(row.get("usr", "")) != self._selected_sell_user:
                 continue
             aid = row.get("acc_id")
             if aid is not None:
-                _send_ctrl({"acc_id": aid, "code": self._current_sell_code,
+                account = self._base_name(row.get("usr", ""))
+                _send_ctrl({"acc_id": aid, "code": code,
                     "strategy": 2, "sell_type": 2, "open": 1, "stype": st.get("type",""),
                     **self._build_params(st.get("type",""))})
+                _set_status(
+                    code=code,
+                    status="pending", acc_id=aid,
+                    account=account, strategy=2,
+                    sell_type=2, action_type="auto_sell",
+                    source="sell_panel", stype=st.get("type","")
+                )
+                accounts[aid] = account
                 sent = True
-        if not sent:
-            return
+        if sent:
+            self._auto_sell_active = True
+            self._auto_sell_accounts = accounts
+            self._last_auto_stype = st.get("type", "")
+            self._btn_auto.setText("关闭卖出")
+            self._btn_auto.setProperty("closing", "true")
+            self._btn_auto.style().unpolish(self._btn_auto)
+            self._btn_auto.style().polish(self._btn_auto)
 
     def _on_manual_sell(self):
+        code = self._current_sell_code
+        if not code:
+            return
+        if self._manual_sell_active:
+            # 取消手动卖
+            for aid, account in self._manual_sell_accounts.items():
+                _send_ctrl({"acc_id": aid, "code": code,
+                    "strategy": 2, "sell_type": 1, "open": 0,
+                    "manual": 1, "stype": self._last_manual_stype})
+                _set_status(
+                    code=code, status=0, acc_id=aid,
+                    account=account, strategy=2,
+                    sell_type=1, action_type="cancel_manual_sell",
+                    source="sell_panel", stype=self._last_manual_stype
+                )
+            self._manual_sell_active = False
+            self._manual_sell_accounts.clear()
+            self._last_manual_stype = ""
+            self._btn_manual.setText("手动卖")
+            return
         if not self._check_position_ok():
             msg = QMessageBox(self); msg.setWindowTitle("仓位不足")
             msg.setText(f"《{self._sell_name_lbl.text()}》当前仓位为 0，无法卖出。")
@@ -232,34 +299,69 @@ class SellPanel(QWidget):
         idx = self._strategy_combo.currentIndex()
         st = self._strategies[idx] if 0 <= idx < len(self._strategies) else {}
         sent = False
+        accounts = {}
         for row in self._past_hold:
-            if row.get("code") != self._current_sell_code: continue
+            if row.get("code") != code: continue
             if row.get("curvol", 0) <= 0: continue
             if self._selected_sell_user and self._base_name(row.get("usr", "")) != self._selected_sell_user:
                 continue
             aid = row.get("acc_id")
             if aid is not None:
-                _send_ctrl({"acc_id": aid, "code": self._current_sell_code,
+                account = self._base_name(row.get("usr", ""))
+                _send_ctrl({"acc_id": aid, "code": code,
                     "strategy": 2, "sell_type": 2, "open": 1, "manual": 1, "stype": st.get("type",""),
                     **self._build_params(st.get("type","")),
                     "qty": self._sb_qty.value() if self._rb_qty.isChecked() else 0,
                     "pos_pct": self._sb_pos.value() if self._rb_pos.isChecked() else 0})
+                _set_status(
+                    code=code,
+                    status="pending", acc_id=aid,
+                    account=account, strategy=2,
+                    sell_type=2, action_type="manual_sell",
+                    source="sell_panel", stype=st.get("type","")
+                )
+                accounts[aid] = account
                 sent = True
-        if not sent:
-            return
+        if sent:
+            self._manual_sell_active = True
+            self._manual_sell_accounts = accounts
+            self._last_manual_stype = st.get("type", "")
+            self._btn_manual.setText("关闭卖出")
+            self._btn_manual.setProperty("closing", "true")
+            self._btn_manual.style().unpolish(self._btn_manual)
+            self._btn_manual.style().polish(self._btn_manual)
 
     def update_stock(self, name, code, uplimit, downlimit, current):
         if code != self._current_sell_code:
             self._current_sell_code  = code
             self._selected_sell_user = None
             self._sell_user_btn.setText("全部")
+            self._reset_sell_buttons()
         self._sell_name_lbl.setText(f"{name}  {code}")
         self._sell_price_up.setText(f"涨停 {uplimit:.2f}")
         self._sell_price_down.setText(f"跌停 {downlimit:.2f}")
         self._sell_sb_price.setValue(current)
-        self._sell_sb_fix.setRange(downlimit, uplimit)
+        self._uplimit = uplimit
+        self._downlimit = downlimit
+        self._sell_sb_fix.setRange(0, 99999)
         self._sell_sb_fix.setToolTip(f"涨停: {uplimit:.2f}  |  跌停: {downlimit:.2f}")
         self._sell_sb_fix.setValue(uplimit)
+
+    def _reset_sell_buttons(self):
+        self._auto_sell_active = False
+        self._manual_sell_active = False
+        self._auto_sell_accounts.clear()
+        self._manual_sell_accounts.clear()
+        self._last_auto_stype = ""
+        self._last_manual_stype = ""
+        self._btn_auto.setText("自动卖")
+        self._btn_auto.setProperty("closing", "false")
+        self._btn_auto.style().unpolish(self._btn_auto)
+        self._btn_auto.style().polish(self._btn_auto)
+        self._btn_manual.setText("手动卖")
+        self._btn_manual.setProperty("closing", "false")
+        self._btn_manual.style().unpolish(self._btn_manual)
+        self._btn_manual.style().polish(self._btn_manual)
 
     def set_past_hold(self, past_hold):
         self._past_hold = past_hold
@@ -308,6 +410,16 @@ class SellPanel(QWidget):
         lbl = QLabel(text)
         lbl.setStyleSheet("color:#8aa0b8;font-size:12px;")
         return lbl
+
+    def eventFilter(self, obj, event):
+        if obj is self._sell_sb_fix and event.type() == QEvent.Type.KeyPress:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                val = self._sell_sb_fix.value()
+                if val > self._uplimit:
+                    self._sell_sb_fix.setValue(self._uplimit)
+                elif val < self._downlimit:
+                    self._sell_sb_fix.setValue(self._downlimit)
+        return super().eventFilter(obj, event)
 
     @staticmethod
     def _base_name(usr):

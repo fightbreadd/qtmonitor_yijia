@@ -3,7 +3,7 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                              QLabel, QPushButton, QFrame)
 from PyQt6.QtCore import Qt
 from .order_matrix import OrderMatrix
-from data.ctrl import send as _send_ctrl
+from data.ctrl import send as _send_ctrl, set_status as _set_status
 
 _USER_COLORS = [
     "#c0392b",  # 红
@@ -323,8 +323,22 @@ class StockCard(QWidget):
                 if self._acc_ids:
                     for aid in self._acc_ids:
                         _send_ctrl({'acc_id': aid, 'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'open': 1})
+                        _set_status(
+                            code=bare_code,
+                            status="pending", acc_id=aid, strategy=3,
+                            cancel_type=3,
+                            action_type='cancel_all',
+                            source='cancel_panel'
+                        )
                 else:
                     _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'open': 1})
+                    _set_status(
+                        code=bare_code,
+                        status="pending", strategy=3,
+                        cancel_type=3,
+                        action_type='cancel_all',
+                        source='cancel_panel'
+                    )
 
         btn.clicked.connect(on_click)
 
@@ -335,6 +349,16 @@ class StockCard(QWidget):
             closing = btn.text() == "关闭撤单"
             open_val = 1 if closing else 0
             _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 1, 'open': open_val})
+            # ── 写入撤单状态表 ──────────────────────────────────────
+            _set_status(
+                code=bare_code,
+                status=0 if closing else "pending",
+                strategy=3,
+                cancel_type=1,
+                action_type='toggle',
+                source='cancel_panel'
+            )
+            # ───────────────────────────────────────────────────────
             if closing:
                 btn.setText("开启撤单")
                 btn.setObjectName("btnCancelOn")

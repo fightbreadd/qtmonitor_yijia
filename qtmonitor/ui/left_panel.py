@@ -190,6 +190,10 @@ class LeftPanel(QWidget):
         self._stream_ts: dict = {}   # code -> last stream epoch (float)
         # 与 _StreamWorker 共享，冷启动时预填，避免重复 new_code
         self._seen_codes: set = set()
+        # 记录卡片无用户数据的起始时间，超过 _STREAM_TTL 后隐藏
+        self._no_user_since: dict = {}
+        # 已经因无用户数据被隐藏过期的 code，除非有新订单否则不再显示
+        self._expired_codes: set = set()
 
         self._build()
         self._connect_workers()
@@ -281,29 +285,55 @@ class LeftPanel(QWidget):
 
     # ── slots ──────────────────────────────────────────────────────────────
 
-    def _apply_cancel_refresh(self, orders_data: dict, _unused: dict):  # orders_data 只含 cancelable=True 的订单；不在其中但 tick 还新鲜的卡片保持可见
+    def _apply_cancel_refresh(self, orders_data: dict, _unused: dict):  # orders_data 只含 cancelable=True 的订单；不在其中则启动10秒倒计时后隐藏
+        from data.ctrl import get_status, set_status
+        now = time.time()
+
         for code, new_data in orders_data.items():
+            # 有用户数据，清除过期标记和无用户数据倒计时
+            self._no_user_since.pop(code, None)
+            self._expired_codes.discard(code)
+
             if code in self._card_map:
                 self._card_map[code].update_cancelable_data(new_data)
                 self._card_map[code].show()
             else:
+                # ── 自动重置：票重新出现在撤单界面时，若 Redis 中 status=1 则重置为 0 ──
+                st = get_status(code=code)
+                if st and st.get('status') == 1:
+                    set_status(
+                        code=code,
+                        status=0, strategy=3, cancel_type=1,
+                        action_type='auto_reset',
+                        source='cancel_panel'
+                    )
+                # ─────────────────────────────────────────────────────────────────
                 full_key = new_data.pop("full_key", f"SZ{code}")
                 card = StockCard(full_key, new_data)
                 self._card_map[code] = card
                 if self._cancel_vlay:
                     self._cancel_vlay.insertWidget(self._cancel_vlay.count() - 1, card)
 
-        now = time.time()
         for code, card in self._card_map.items():
-            if code not in orders_data:
-                snap_fresh   = now - self._snap_ts.get(code, 0)   <= _STREAM_TTL
-                stream_fresh = now - self._stream_ts.get(code, 0) <= _STREAM_TTL
-                if (snap_fresh or stream_fresh) and (card._snap_list or card._qx_list):
-                    card.update_cancelable_data(
-                        {"usr_vols": set(), "usr_vols_detail": {}, "fund": 0, "remain": 0})
-                    card.show()
-                else:
-                    card.hide()
+            if code in orders_data:
+                continue
+            # 已经过期隐藏的卡片不再重复处理，保持隐藏
+            if code in self._expired_codes:
+                continue
+
+            # 没有用户数据：开始/继续倒计时
+            if code not in self._no_user_since:
+                self._no_user_since[code] = now
+
+            # 超过10秒就隐藏并标记过期，否则清空用户数据保持显示
+            if (now - self._no_user_since[code]) > _STREAM_TTL:
+                card.hide()
+                self._expired_codes.add(code)
+                self._no_user_since.pop(code, None)
+            else:
+                card.update_cancelable_data(
+                    {"usr_vols": set(), "usr_vols_detail": {}, "fund": 0, "remain": 0})
+                card.show()
 
     def _on_snap_update(self, code: str, vols: list):  # snap 是五十档截面快照；stream 是逐笔列表，两路数据互为补充
         self._snap_ts[code] = time.time()
@@ -317,8 +347,19 @@ class LeftPanel(QWidget):
 
     def _on_new_code(self, full_key: str, list50: list, qx_list: list):
         bare = full_key[2:]
-        if bare in self._card_map:
+        if bare in self._card_map or bare in self._expired_codes:
             return
+        # ── 自动重置：新 code 出现时，若 Redis 中撤单 status=1 则重置为 0 ──
+        from data.ctrl import get_status, set_status
+        st = get_status(code=bare)
+        if st and st.get('status') == 1:
+            set_status(
+                code=bare,
+                status=0, strategy=3, cancel_type=1,
+                action_type='auto_reset',
+                source='cancel_panel'
+            )
+        # ─────────────────────────────────────────────────────────────────
         info = self._stocks.get(bare, {})
         data = {
             "name":              info.get("name", bare),
@@ -343,23 +384,35 @@ class LeftPanel(QWidget):
 
     def _expire_no_user_cards(self):
         """
-        对齐 My_Front _expire_cache 规则：
-          - snap / stream 任一在 TTL 内有更新 → 保留
-          - 两个都超时 + 无用户订单 → 隐藏
-          - 两个都超时 + 有用户订单 → 不处理（由 _apply_cancel_refresh 维护）
+        兜底：无用户数据的卡片超过 _STREAM_TTL（10秒）后强制隐藏并标记过期。
+        有用户订单的卡片由 _apply_cancel_refresh 维护，此处跳过。
+        已标记过期的卡片保持隐藏，除非 _apply_cancel_refresh 发现新订单。
         """
         now = time.time()
         for code, card in self._card_map.items():
             if card._usr_vols_detail or card._usr_vols:
+                self._no_user_since.pop(code, None)
+                self._expired_codes.discard(code)
                 continue
-            snap_ts   = self._snap_ts.get(code, 0)
-            stream_ts = self._stream_ts.get(code, 0)
-            snap_exp   = (now - snap_ts)   > _STREAM_TTL if snap_ts   else True
-            stream_exp = (now - stream_ts) > _STREAM_TTL if stream_ts else True
-            if snap_exp and stream_exp:
+            if code in self._expired_codes:
+                continue
+            no_user_since = self._no_user_since.get(code, 0)
+            if no_user_since and (now - no_user_since) > _STREAM_TTL:
                 card.hide()
+                self._expired_codes.add(code)
+                self._no_user_since.pop(code, None)
 
     # ── UI ─────────────────────────────────────────────────────────────────
+
+    def manual_refresh(self):
+        try:
+            from data.db_client import make_redis
+            r = make_redis()
+            r.ping()
+            self._cold_start_cards(r)
+            print("[OK] 左侧面板已手动刷新")
+        except Exception as e:
+            print(f"[warn] 左侧面板手动刷新失败: {e}")
 
     def _build(self):
         root = QVBoxLayout(self)
