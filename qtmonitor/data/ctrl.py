@@ -3,6 +3,7 @@ import logging
 import os
 import socket
 from datetime import datetime
+from typing import Optional
 from utils.resource_path import app_dir
 
 _r_ctrl = None
@@ -113,7 +114,7 @@ def set_status(code: str, status, **extra) -> bool:
         return False
 
 
-def get_status(code: str, acc_id=None, op_type=None, account=None) -> dict | None:
+def get_status(code: str, acc_id=None, op_type=None, account=None) -> Optional[dict]:
     """Read operation status from Redis db=2; returns a legacy-like status field."""
     global _r_ctrl
     op = op_type or OP_CANCEL
