@@ -134,7 +134,8 @@ class StockCard(QWidget):
         remain_label.setObjectName("remainLabel")
         self._remain_label = remain_label
 
-        _init_off = self.data.get("canceloff", False)
+        # 撤单策略默认开启（可撤），按钮显示"关闭撤单"
+        _init_off = False
         btn_cancel_off = QPushButton("开启撤单" if _init_off else "关闭撤单")
         btn_cancel_off.setObjectName("btnCancelOn" if _init_off else "btnCancelOff")
         btn_cancel_off.setFixedHeight(24)
@@ -194,7 +195,7 @@ class StockCard(QWidget):
 
         # ── 用户 badge 行 ──────────────────────────────────────
         usr_bar = QWidget()
-        usr_bar.setStyleSheet("background-color:#192533; padding:2px 8px;")
+        usr_bar.setStyleSheet("background-color:#101c26; padding:2px 8px;")
         ulay = QHBoxLayout(usr_bar)
         ulay.setContentsMargins(8, 2, 8, 2)
         ulay.setSpacing(4)
@@ -214,7 +215,7 @@ class StockCard(QWidget):
 
         ulay.addStretch()
 
-        fund_lbl = QLabel(f"资金: {self.data['fund']:,.2f}   剩(手): {self.data['remain']}")
+        fund_lbl = QLabel(f"资金: {self.data['fund']:,.2f}")
         fund_lbl.setObjectName("fundLabel")
         self._fund_lbl = fund_lbl
         ulay.addWidget(fund_lbl)
@@ -257,9 +258,7 @@ class StockCard(QWidget):
     def update_remaining(self, remaining: int):
         if self._remain_label:
             self._remain_label.setText(f"剩手: {remaining}")
-        if self._fund_lbl:
-            txt = re.sub(r'剩\(手\): \d+', f'剩(手): {remaining}', self._fund_lbl.text())
-            self._fund_lbl.setText(txt)
+        # 资金栏不再显示剩手
 
     def update_cancelable_data(self, data: dict):  # CancelWorker 每 2s 推送；重建用户 badge 并重算高亮，与最新订单保持同步
         self._usr_vols        = data.get('usr_vols', set())
@@ -278,7 +277,7 @@ class StockCard(QWidget):
         fund   = data.get('fund', 0)
         remain = data.get('remain', 0)
         if self._fund_lbl:
-            self._fund_lbl.setText(f"资金: {fund:,.2f}   剩(手): {remain}")
+            self._fund_lbl.setText(f"资金: {fund:,.2f}")
 
     def _recalc_remaining(self):  # 剩手 = 用户挂单首档位置之前所有档的量能之和（衡量需消化的量）
         qx = self._qx_list if self._qx_list else self._snap_list
@@ -323,37 +322,23 @@ class StockCard(QWidget):
                 if self._acc_ids:
                     for aid in self._acc_ids:
                         _send_ctrl({'acc_id': aid, 'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'open': 1})
-                        _set_status(
-                            code=bare_code,
-                            status="pending", acc_id=aid, strategy=3,
-                            cancel_type=3,
-                            action_type='cancel_all',
-                            source='cancel_panel'
-                        )
                 else:
                     _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'open': 1})
-                    _set_status(
-                        code=bare_code,
-                        status="pending", strategy=3,
-                        cancel_type=3,
-                        action_type='cancel_all',
-                        source='cancel_panel'
-                    )
 
         btn.clicked.connect(on_click)
 
-    def _bind_cancel_toggle(self, btn):  # 开启/关闭撤单策略，strategy=3 发到 Redis
+    def _bind_cancel_toggle(self, btn):  # 开启/关闭撤单策略，strategy="Cancel_Order" 写到 Redis
         bare_code = self.code[2:] if len(self.code) > 2 else self.code
 
         def on_click():
             closing = btn.text() == "关闭撤单"
-            open_val = 1 if closing else 0
+            open_val = 0 if closing else 1
             _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 1, 'open': open_val})
             # ── 写入撤单状态表 ──────────────────────────────────────
             _set_status(
                 code=bare_code,
-                status=0 if closing else "pending",
-                strategy=3,
+                status=0 if closing else 1,
+                strategy="Cancel_Order",
                 cancel_type=1,
                 action_type='toggle',
                 source='cancel_panel'

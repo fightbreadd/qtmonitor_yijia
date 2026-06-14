@@ -1,14 +1,16 @@
 ﻿from PyQt6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
                              QLabel, QPushButton, QSplitter, QApplication)
-from PyQt6.QtCore import Qt, QPoint
+from PyQt6.QtCore import Qt, QPoint, QTimer
 from PyQt6.QtGui import QFont
 from ui.left_panel import LeftPanel
 from ui.right_panel import RightPanel
+from datetime import datetime, timedelta
 
 
 class MainWindow(QMainWindow):
     def __init__(self, user_info, ord_msg_inline, trade_hold, past_hold,
-                 usr_asset, buy_ordin, sell_ordin, sell_stock):
+                 usr_asset, buy_ordin, sell_ordin, sell_stock,
+                 ws_client=None):
         super().__init__()
         self.setWindowTitle("YJ测试")
         self.resize(1380, 860)
@@ -27,9 +29,10 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(6)
 
-        self._left = LeftPanel(user_info, ord_msg_inline)
+        self._left = LeftPanel(user_info, ord_msg_inline, ws_client=ws_client)
         self._right = RightPanel(trade_hold, past_hold, usr_asset,
-                                 buy_ordin, sell_ordin, sell_stock)
+                                 buy_ordin, sell_ordin, sell_stock,
+                                 ws_client=ws_client)
 
         splitter.addWidget(self._left)
         splitter.addWidget(self._right)
@@ -37,6 +40,28 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(1, 6)
 
         root.addWidget(splitter, 1)
+
+        self._schedule_daily_reset()
+
+    def _schedule_daily_reset(self):
+        now = datetime.now()
+        next_run = now.replace(hour=8, minute=0, second=0, microsecond=0)
+        if next_run <= now:
+            next_run += timedelta(days=1)
+        ms = int((next_run - now).total_seconds() * 1000)
+        QTimer.singleShot(ms, self._do_daily_reset)
+        print(f'[daily_reset] 已调度，下次执行: {next_run.strftime("%Y-%m-%d %H:%M:%S")}')
+
+    def _do_daily_reset(self):
+        print('[daily_reset] 开始执行每日初始化...')
+        from data.ctrl import daily_reset_redis
+        from data.live_data import daily_reset_cache
+        daily_reset_redis()
+        daily_reset_cache()
+        self._right.daily_reset()
+        self._refresh_ui()
+        print('[daily_reset] 每日初始化完成')
+        self._schedule_daily_reset()
 
     def _refresh_ui(self):
         self._left.manual_refresh()

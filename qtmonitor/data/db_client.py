@@ -7,7 +7,7 @@ _SSL  = resource_path('ssl')
 
 def make_redis() -> redis.Redis:  # db=1：行情数据（tick snapshot / stream）
     return redis.Redis(
-        host='47.107.144.129', port=6370, db=1,
+        host='111.9.14.34', port=6370, db=1,
         ssl=True,
         ssl_ca_certs=os.path.join(_SSL, 'ca.crt'),
         ssl_certfile=os.path.join(_SSL, 'redis.crt'),
@@ -16,11 +16,12 @@ def make_redis() -> redis.Redis:  # db=1：行情数据（tick snapshot / stream
         decode_responses=True,
         socket_timeout=5,
         socket_connect_timeout=5,
+        socket_keepalive=True,
     )
 
 def make_mongo() -> MongoClient:  # writer 账号，可读可写
     return MongoClient(
-        host='47.107.144.129', port=27017,
+        host='111.9.14.34', port=27017,
         username='writer', password='Zara52%+8',
         authSource='admin',
         serverSelectionTimeoutMS=5000,
@@ -29,7 +30,7 @@ def make_mongo() -> MongoClient:  # writer 账号，可读可写
 
 def make_redis_ctrl() -> redis.Redis:  # db=2：指令队列，lpush 写入，C++ 后端 brpop 消费
     return redis.Redis(
-        host='47.107.144.129', port=6370, db=2,
+        host='111.9.14.34', port=6370, db=2,
         ssl=True,
         ssl_ca_certs=os.path.join(_SSL, 'ca.crt'),
         ssl_certfile=os.path.join(_SSL, 'redis.crt'),
@@ -38,4 +39,5 @@ def make_redis_ctrl() -> redis.Redis:  # db=2：指令队列，lpush 写入，C+
         decode_responses=True,
         socket_timeout=5,
         socket_connect_timeout=5,
+        socket_keepalive=True,
     )

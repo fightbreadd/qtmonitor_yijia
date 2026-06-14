@@ -31,15 +31,15 @@ class _HighlightDelegate(QStyledItemDelegate):
 
 
 class HologramDialog(QDialog):
-    """全息逐笔弹窗 — 20 列网格，用户手数高亮"""
+    """全息逐笔弹窗 — 10 列网格，用户手数高亮"""
 
-    COLS = 20
+    COLS = 10
 
     def __init__(self, card, parent=None):
         super().__init__(parent)
         self._card = card
         self.setWindowTitle(f"全息 — {card.code}")
-        self.setStyleSheet("background-color:#182535; color:#e0e8f0;")
+        self.setStyleSheet("background-color:#0f1a25; color:#e0e8f0;")
         self._build()
         # 先给一个初始尺寸，_refresh 里会根据实际行数重新计算
         self.resize(self.COLS * _COL_W + _PAD + 4, 400)
@@ -78,7 +78,7 @@ class HologramDialog(QDialog):
         hdr.addWidget(btn_close)
         lay.addLayout(hdr)
 
-        # 20 列表格
+        # 10 列表格
         self._tbl = QTableWidget(0, self.COLS)
         self._tbl.horizontalHeader().setVisible(False)
         self._tbl.verticalHeader().setVisible(False)
@@ -86,7 +86,7 @@ class HologramDialog(QDialog):
         self._tbl.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self._tbl.setShowGrid(True)
         self._tbl.setStyleSheet(
-            "QTableWidget{background:#182535; gridline-color:#2a4060; border:none;}"
+            "QTableWidget{background:#0f1a25; gridline-color:#2a4060; border:none;}"
             "QTableWidget::item{padding:1px 3px; border:1px solid #2a4060;}"
         )
         self._tbl.setFont(QFont("WenQuanYi Micro Hei", 10))
@@ -114,13 +114,19 @@ class HologramDialog(QDialog):
         dlg_w = tbl_w + _PAD
         dlg_h = tbl_h + _HDR_H + _PAD
 
-        screen = QApplication.primaryScreen().availableGeometry()
-        dlg_w = min(dlg_w, screen.width()  - 40)
-        dlg_h = min(dlg_h, screen.height() - 40)
-
         self.setFixedSize(dlg_w, dlg_h)
-        self.move(screen.x() + (screen.width()  - dlg_w) // 2,
-                  screen.y() + (screen.height() - dlg_h) // 2)
+
+        # 定位到父窗口（主界面）中心
+        parent = self.parent()
+        if parent:
+            geo = parent.geometry()
+            x = geo.x() + (geo.width() - dlg_w) // 2
+            y = geo.y() + (geo.height() - dlg_h) // 2
+            self.move(x, y)
+        else:
+            screen = QApplication.primaryScreen().availableGeometry()
+            self.move(screen.x() + (screen.width()  - dlg_w) // 2,
+                      screen.y() + (screen.height() - dlg_h) // 2)
 
     def _build_vol_color_map(self):
         """构建 vol(int) → (color, usr_name) 映射"""

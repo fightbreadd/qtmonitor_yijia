@@ -1,14 +1,14 @@
 /* ===== 全局 ===== */
 QWidget {
-    background-color: #182535;
+    background-color: #0f1a25;
     color: #e0e8f0;
     font-family: "Microsoft YaHei", "SimHei", sans-serif;
     font-size: 13px;
 }
-QMainWindow { background-color: #182535; }
+QMainWindow { background-color: #0f1a25; }
 
 /* ===== 标题栏 ===== */
-#titleBar { background-color: #1a2a3a; border-bottom: 1px solid #0f1e2d; }
+#titleBar { background-color: #111d28; border-bottom: 1px solid #0f1e2d; }
 #titleLabel { color: #e0e8f0; font-size: 15px; font-weight: bold; }
 #titleBtn { background: transparent; border: none; color: #8aa0b8; font-size: 16px; padding: 4px 10px; border-radius: 4px; }
 #titleBtn:hover { background-color: #253a50; color: #e0e8f0; }
@@ -22,7 +22,7 @@ QSplitter::handle:hover { background-color: #4a9eff; }
 QSplitter::handle:pressed { background-color: #2196f3; }
 
 #tabBtn {
-    background-color: #1e3044; color: #8aa0b8;
+    background-color: #152233; color: #8aa0b8;
     border: none; border-bottom: 2px solid transparent;
     padding: 8px 18px; font-size: 13px;
 }
@@ -32,12 +32,12 @@ QSplitter::handle:pressed { background-color: #2196f3; }
     font-weight: bold; border-bottom: 2px solid #4a9eff;
 }
 
-#infoBar { background-color: #1a2a3a; border-bottom: 1px solid #0f1e2d; padding: 4px 10px; }
+#infoBar { background-color: #111d28; border-bottom: 1px solid #0f1e2d; padding: 4px 10px; }
 #infoLabel { color: #8aa0b8; font-size: 12px; }
 #infoValue { color: #e0e8f0; font-size: 12px; font-weight: bold; }
 
-#stockCard { background-color: #1e3044; border: 1px solid #2a4060; border-radius: 4px; margin: 4px; }
-#stockCardHeader { background-color: #1e3044; border-bottom: 1px solid #2a4060; padding: 4px 8px; }
+#stockCard { background-color: #152233; border: 1px solid #2a4060; border-radius: 4px; margin: 4px; }
+#stockCardHeader { background-color: #152233; border-bottom: 1px solid #2a4060; padding: 4px 8px; }
 #stockCodeLabel { color: #e0e8f0; font-size: 13px; font-weight: bold; }
 #uplimitLabel { color: #f44336; font-size: 12px; }
 #remainLabel  { color: #f44336; font-size: 14px; font-weight: bold; }
@@ -52,19 +52,19 @@ QSplitter::handle:pressed { background-color: #2196f3; }
 #btnCancel:hover    { background-color: #f57c00; }
 #btnExpand    { background-color: #253a50; color: #8aa0b8; border: 1px solid #2a4060; border-radius: 3px; padding: 2px 6px; }
 
-#cancelCondBar { background-color: #192533; border-bottom: 1px solid #2a4060; padding: 2px 8px; }
+#cancelCondBar { background-color: #101c26; border-bottom: 1px solid #2a4060; padding: 2px 8px; }
 #cancelCondLabel { color: #8aa0b8; font-size: 12px; }
 #usrInfoLabel { color: #b0c4d8; font-size: 11px; }
 #fundLabel    { color: #b0c4d8; font-size: 11px; }
 
-#orderMatrix { background-color: #182535; gridline-color: #2a4060; border: none; selection-background-color: #1565c0; }
+#orderMatrix { background-color: #0f1a25; gridline-color: #2a4060; border: none; selection-background-color: #1565c0; }
 #orderMatrix::item { color: #e0e8f0; border: 1px solid #243650; padding: 1px 3px; }
 #orderMatrix::item:selected { background-color: #1565c0; }
-#orderMatrix QHeaderView::section { background-color: #1a2a3a; color: transparent; border: 1px solid #2a4060; height: 0px; }
+#orderMatrix QHeaderView::section { background-color: #111d28; color: transparent; border: 1px solid #2a4060; height: 0px; }
 
 QTableWidget {
-    background-color: #182535;
-    alternate-background-color: #1e2f40;
+    background-color: #0f1a25;
+    alternate-background-color: #141f2d;
     gridline-color: #2a4060;
     border: none;
     selection-background-color: #1a4a7a;
@@ -73,7 +73,7 @@ QTableWidget {
 QTableWidget::item { padding: 3px 6px; border-bottom: 1px solid #243650; }
 QTableWidget::item:selected { background-color: #1a4a7a; color: white; }
 QHeaderView::section {
-    background-color: #1a2a3a; color: #8aa0b8;
+    background-color: #111d28; color: #8aa0b8;
     border: none; border-right: 1px solid #2a4060; border-bottom: 1px solid #2a4060;
     padding: 4px 6px; font-weight: bold; font-size: 12px;
 }
@@ -84,11 +84,11 @@ QHeaderView::section {
 #priceCurrent  { color: #4caf50; font-weight: bold; font-size: 13px; }
 #btnUplimitSell { background-color: #e57373; color: white; border: none; border-radius: 3px; padding: 3px 10px; font-size: 12px; }
 #btnUplimitSell:hover { background-color: #ef5350; }
-#sellFormArea { background-color: #1e3044; border: 1px solid #2a4060; border-radius: 4px; padding: 6px; }
+#sellFormArea { background-color: #152233; border: 1px solid #2a4060; border-radius: 4px; padding: 6px; }
 
 QComboBox { background-color: #253a50; color: #e0e8f0; border: 1px solid #3a5a7a; border-radius: 3px; padding: 2px 6px; min-width: 55px; }
 QComboBox::drop-down { border: none; width: 14px; }
-QComboBox QAbstractItemView { background-color: #1e3044; border: 1px solid #3a5a7a; selection-background-color: #1565c0; color: #e0e8f0; }
+QComboBox QAbstractItemView { background-color: #152233; border: 1px solid #3a5a7a; selection-background-color: #1565c0; color: #e0e8f0; }
 QDoubleSpinBox, QSpinBox { background-color: #253a50; color: #e0e8f0; border: 1px solid #3a5a7a; border-radius: 3px; padding: 2px 4px; }
 QDoubleSpinBox::up-button, QSpinBox::up-button,
 QDoubleSpinBox::down-button, QSpinBox::down-button { background-color: #7a9ab8; border: none; border-radius: 2px; width: 16px; }
@@ -107,12 +107,13 @@ QDoubleSpinBox::down-arrow, QSpinBox::down-arrow {
 }
 
 QRadioButton { color: #b0c4d8; spacing: 4px; }
-QRadioButton::indicator { width: 12px; height: 12px; border-radius: 6px; border: 1px solid #4a7aaa; background-color: #1a2a3a; }
+QRadioButton::indicator { width: 12px; height: 12px; border-radius: 6px; border: 1px solid #4a7aaa; background-color: #111d28; }
 QRadioButton::indicator:checked { background-color: #2196f3; border-color: #2196f3; }
 
 #btnAutoSell   { background-color: #1565c0; color: white; border: none; border-radius: 4px; padding: 6px 20px; font-size: 13px; font-weight: bold; min-width: 80px; }
 #btnAutoSell:hover { background-color: #1976d2; }
-#btnAutoSell[closing="true"] { color: #ff5252; }
+#btnAutoSell[closing="true"] { background-color: #c0392b; color: white; }
+#btnAutoSell[closing="true"]:hover { background-color: #e53935; }
 #btnManualSell { background-color: transparent; color: #2196f3; border: 1px solid #2196f3; border-radius: 4px; padding: 6px 20px; font-size: 13px; min-width: 80px; }
 #btnManualSell:hover { background-color: #1a3a6a; }
 #btnManualSell[closing="true"] { color: #ff5252; }
@@ -133,11 +134,11 @@ QRadioButton::indicator:checked { background-color: #2196f3; border-color: #2196
 #btnStartSell   { background-color: #0d6efd; color: white; border: none; border-radius: 3px; padding: 3px 10px; font-size: 12px; }
 #btnStartSell:hover { background-color: #1976d2; }
 
-QScrollBar:vertical { background-color: #182535; width: 8px; border: none; }
+QScrollBar:vertical { background-color: #0f1a25; width: 8px; border: none; }
 QScrollBar::handle:vertical { background-color: #2a4060; border-radius: 4px; min-height: 20px; }
 QScrollBar::handle:vertical:hover { background-color: #3a5a7a; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar:horizontal { background-color: #182535; height: 8px; border: none; }
+QScrollBar:horizontal { background-color: #0f1a25; height: 8px; border: none; }
 QScrollBar::handle:horizontal { background-color: #2a4060; border-radius: 4px; min-width: 20px; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 
@@ -145,7 +146,7 @@ QLabel { background: transparent; }
 #hLine { background-color: #2a4060; max-height: 1px; min-height: 1px; }
 #sectionTitle { color: #ccd9e8; font-size: 12px; font-weight: bold; }
 QCheckBox { color: #b0c4d8; spacing: 4px; }
-QCheckBox::indicator { width: 13px; height: 13px; border: 1px solid #4a7aaa; border-radius: 2px; background-color: #1a2a3a; }
+QCheckBox::indicator { width: 13px; height: 13px; border: 1px solid #4a7aaa; border-radius: 2px; background-color: #111d28; }
 QCheckBox::indicator:checked { background-color: #2196f3; border-color: #2196f3; }
 QLineEdit { background-color: #253a50; color: #e0e8f0; border: 1px solid #3a5a7a; border-radius: 3px; padding: 2px 6px; }
 QLineEdit:focus { border-color: #2196f3; }

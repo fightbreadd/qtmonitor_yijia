@@ -1,5 +1,7 @@
 import json
 import time
+import os
+import logging
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                              QLabel, QPushButton, QScrollArea, QFrame)
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
@@ -8,6 +10,16 @@ from widgets.stock_card import StockCard
 _TEST_CODES  = {"000001", "600000"}
 _STREAM_TTL  = 10    # 与 My_Front _CACHE_TTL_MS=10s 对齐
 _COLD_COUNT  = 3000  # 冷启动回溯条目数（约覆盖近 1~2 分钟的 tick）
+
+# 给左侧单独配一个日志文件，方便无控制台时排错
+_LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'logs')
+os.makedirs(_LOG_DIR, exist_ok=True)
+_lpanel_logger = logging.getLogger('qtmonitor.left_panel')
+if not _lpanel_logger.handlers:
+    _h = logging.FileHandler(os.path.join(_LOG_DIR, 'left_panel.log'), encoding='utf-8')
+    _h.setFormatter(logging.Formatter('%(asctime)s | %(message)s'))
+    _lpanel_logger.addHandler(_h)
+    _lpanel_logger.setLevel(logging.INFO)
 
 
 class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡片的挂单用户和剩手数据
@@ -18,9 +30,23 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
         self._mongo_ust = mongo_ust
         self._mongo_fi  = mongo_fi
         self._stocks    = stocks
+        self._client    = mongo_ust.database.client
 
     def run(self):
         while not self.isInterruptionRequested():
+            # 健康检查与自动重连
+            try:
+                self._client.admin.command('ping')
+            except Exception:
+                try:
+                    from data.connection_pool import get_mongo
+                    self._client = get_mongo()
+                    self._mongo_ust = self._client["UST_Cloud"]
+                    self._mongo_fi  = self._client["Front_Info"]
+                except Exception as e:
+                    print(f"[warn] CancelWorker reconnect failed: {e}")
+                    self.msleep(5000)
+                    continue
             try:
                 ust = self._mongo_ust
                 fi  = self._mongo_fi
@@ -40,10 +66,16 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
 
                 from collections import defaultdict
                 orders_by_code = defaultdict(list)
-                for o in ust["userorder"].find({"side": 1, "cancelable": True}):
+                # 在 Python 中过滤 cancelable，兼容 bool/int/str 多种存储类型
+                for o in ust["userorder"].find({"side": 1}):
                     code = o.get("code", "")
-                    if code and code not in _TEST_CODES:
-                        orders_by_code[code].append(o)
+                    if not code or code in _TEST_CODES:
+                        continue
+                    cancelable = o.get("cancelable", False)
+                    # 排除明确的假值（False, 0, "0", "false", "" 等）
+                    if not cancelable or str(cancelable).lower() in ("false", "0", ""):
+                        continue
+                    orders_by_code[code].append(o)
 
                 result = {}
                 for code, code_orders in orders_by_code.items():
@@ -91,14 +123,19 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
                         "buy_ord_count":     buy_ord_count,
                         "buy_ord_amount":    0.0,
                         "threshold":         0.0,
-                        "usr_vols":          usr_vols,
+                        "usr_vols":          list(usr_vols),
                         "usr_vols_detail":   usr_vols_detail,
                         "acc_ids":           list(unique_accts),
                     }
 
                 self.refreshed.emit(result, {})
+                log_msg = f"[CancelWorker] 刷新到 {len(result)} 个 code"
+                print(log_msg)
+                _lpanel_logger.info(log_msg)
             except Exception as e:
-                print(f"[warn] CancelWorker: {e}")
+                err_msg = f"[CancelWorker] 异常: {e}"
+                print(err_msg)
+                _lpanel_logger.error(err_msg)
             self.msleep(2000)
 
 
@@ -121,6 +158,17 @@ class _StreamWorker(QThread):  # 每 100ms xread Redis tick stream，驱动五�
         stream_keys = ("SZtickstream",)
 
         while not self.isInterruptionRequested():
+            # 健康检查与自动重连
+            try:
+                self._r.ping()
+            except Exception:
+                try:
+                    from data.connection_pool import get_redis
+                    self._r = get_redis()
+                except Exception as e:
+                    print(f"[warn] StreamWorker reconnect failed: {e}")
+                    self.msleep(5000)
+                    continue
             for stream_key in snap_keys:
                 try:
                     entries = self._r.xread(
@@ -173,10 +221,11 @@ class _StreamWorker(QThread):  # 每 100ms xread Redis tick stream，驱动五�
 
 
 class LeftPanel(QWidget):
-    def __init__(self, user_info: dict, ord_msg_inline: dict, parent=None):
+    def __init__(self, user_info: dict, ord_msg_inline: dict, parent=None, ws_client=None):
         super().__init__(parent)
         self.user_info      = user_info
         self.ord_msg_inline = ord_msg_inline
+        self.ws_client      = ws_client
         self._active_tab    = "cancel"
         self._card_map      = {}
         self._stream_ids    = {
@@ -237,14 +286,25 @@ class LeftPanel(QWidget):
     # ── workers ────────────────────────────────────────────────────────────
 
     def _connect_workers(self):
+        if self.ws_client:
+            # WebSocket 模式：注册回调，不再本地直连 Redis/MongoDB
+            self.ws_client.on("tick", self._on_ws_tick)
+            self.ws_client.on("orders", self._on_ws_orders)
+            self._expire_timer = QTimer(self)
+            self._expire_timer.timeout.connect(self._expire_no_user_cards)
+            self._expire_timer.start(2000)
+            print("[OK] LeftPanel 已注册 WebSocket 回调")
+            return
+
+        # 本地直连模式（fallback）
         try:
-            from data.db_client import make_redis
-            r = make_redis()
+            from data.connection_pool import get_redis
+            r = get_redis()
             r.ping()
 
             try:
-                from data.db_client import make_mongo
-                mc = make_mongo()
+                from data.connection_pool import get_mongo
+                mc = get_mongo()
                 mongo_ust = mc["UST_Cloud"]
                 mongo_fi  = mc["Front_Info"]
                 self._stocks = {d["code"]: d for d in mongo_ust["stocklist"].find(
@@ -257,16 +317,13 @@ class LeftPanel(QWidget):
             except Exception as me:
                 print(f"[warn] left_panel MongoDB 连接失败: {me}")
 
-            # 冷启动必须先于设置 stream_ids：已建卡的历史数据不会被重复触发 new_code
-            self._cold_start_cards(r)
-
-            # ② 设置 StreamWorker 起点为当前最新（冷启动已覆盖历史）
+            # 设置 StreamWorker 起点为当前最新
             for key in list(self._stream_ids):
                 entries = r.xrevrange(key, count=1)
                 if entries:
                     self._stream_ids[key] = entries[0][0]
 
-            # ③ 启动实时 StreamWorker
+            # 启动实时 StreamWorker
             self._stream_worker = _StreamWorker(
                 r, self._stream_ids, self._stocks, self._seen_codes)
             self._stream_worker.snap_update.connect(self._on_snap_update)
@@ -274,7 +331,7 @@ class LeftPanel(QWidget):
             self._stream_worker.new_code.connect(self._on_new_code)
             self._stream_worker.start()
 
-            # ④ 过期检查（10s TTL，对齐 My_Front _expire_cache）
+            # 过期检查（10s TTL）
             self._expire_timer = QTimer(self)
             self._expire_timer.timeout.connect(self._expire_no_user_cards)
             self._expire_timer.start(2000)
@@ -299,11 +356,11 @@ class LeftPanel(QWidget):
                 self._card_map[code].show()
             else:
                 # ── 自动重置：票重新出现在撤单界面时，若 Redis 中 status=1 则重置为 0 ──
-                st = get_status(code=code)
+                st = get_status(code=code, op_type="Cancel_Order")
                 if st and st.get('status') == 1:
                     set_status(
                         code=code,
-                        status=0, strategy=3, cancel_type=1,
+                        status=0, strategy="Cancel_Order", cancel_type=1,
                         action_type='auto_reset',
                         source='cancel_panel'
                     )
@@ -351,11 +408,11 @@ class LeftPanel(QWidget):
             return
         # ── 自动重置：新 code 出现时，若 Redis 中撤单 status=1 则重置为 0 ──
         from data.ctrl import get_status, set_status
-        st = get_status(code=bare)
+        st = get_status(code=bare, op_type="Cancel_Order")
         if st and st.get('status') == 1:
             set_status(
                 code=bare,
-                status=0, strategy=3, cancel_type=1,
+                status=0, strategy="Cancel_Order", cancel_type=1,
                 action_type='auto_reset',
                 source='cancel_panel'
             )
@@ -404,12 +461,26 @@ class LeftPanel(QWidget):
 
     # ── UI ─────────────────────────────────────────────────────────────────
 
+    def _on_ws_tick(self, data):
+        """WebSocket tick 消息回调。"""
+        code = data.get("code", "")
+        vols = data.get("vols", [])
+        stream_type = data.get("stream_type", "snap")
+        if stream_type == "snap":
+            self._on_snap_update(code, vols)
+        else:
+            self._on_stream_update(code, vols)
+
+    def _on_ws_orders(self, data):
+        """WebSocket orders 消息回调。"""
+        orders = data.get("orders", {}) if isinstance(data, dict) else data
+        self._apply_cancel_refresh(orders, {})
+
     def manual_refresh(self):
         try:
-            from data.db_client import make_redis
-            r = make_redis()
+            from data.connection_pool import get_redis
+            r = get_redis()
             r.ping()
-            self._cold_start_cards(r)
             print("[OK] 左侧面板已手动刷新")
         except Exception as e:
             print(f"[warn] 左侧面板手动刷新失败: {e}")
@@ -473,10 +544,7 @@ class LeftPanel(QWidget):
         vlay.setSpacing(6)
         self._cancel_vlay = vlay
 
-        for key, data in self.ord_msg_inline.items():
-            card = StockCard(key, data)
-            self._card_map[key[2:]] = card
-            vlay.addWidget(card)
+        # 启动时不预创建卡片，空白等待实时数据到达后动态创建
         vlay.addStretch()
 
         scroll.setWidget(container)

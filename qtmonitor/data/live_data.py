@@ -24,6 +24,17 @@ _STATIC = {
 }
 
 
+def daily_reset_cache():
+    """清空内存中的日级缓存和 stream 缓存，强制下次重新加载。"""
+    _STATIC['date'] = None
+    _STATIC['stocks'] = None
+    _STATIC['accounts'] = None
+    _STATIC['custom_users'] = None
+    for stream in _STREAM_CACHE:
+        _STREAM_CACHE[stream].clear()
+    print('[daily_reset] 内存缓存已清空')
+
+
 def _usr(name, market):
     return f"{name}({_MARKET_CN.get(market, '')})"
 
@@ -36,22 +47,6 @@ def _last_pr(r, code, market=None):
         return json.loads(raw).get('last_pr', 0.0) if raw else 0.0
     except Exception:
         return 0.0
-
-
-def _cold_start_stream(r, codes: set):
-    for stream in ('SZticksnap', 'SHticksnap', 'SZtickstream'):
-        try:
-            for _entry_id, fields in r.xrevrange(stream, count=100):
-                msg = json.loads(fields.get('message', '{}'))
-                c = msg.get('code', '')
-                if c not in _STREAM_CACHE[stream]:
-                    if stream in ('SZticksnap', 'SHticksnap'):
-                        vols = msg.get('vol_list', [])
-                        _STREAM_CACHE[stream][c] = (vols + [0] * 50)[:50]
-                    else:
-                        _STREAM_CACHE[stream][c] = msg.get('vol_list', [])
-        except Exception:
-            pass
 
 
 def _ensure_static(ust, fi):  # stocklist/accountinfo/CustomList 盘中不变，当日首次调用才查库
@@ -103,13 +98,13 @@ def _load_sell_status(ust):
                 continue
             key_text = key.decode('utf-8') if isinstance(key, bytes) else str(key)
             payload = json.loads(raw)
-            if key_text.startswith('op:status:2:'):
+            if key_text.startswith(('op:status:2:', 'op:status:Auto_Sell:')):
                 code = key_text.rsplit(':', 1)[-1]
                 if isinstance(payload, dict) and 'status' not in payload:
                     for account, status in payload.items():
                         status_map[(account, code)] = status
                     continue
-            if not isinstance(payload, dict) or payload.get('strategy') != 2:
+            if not isinstance(payload, dict) or payload.get('strategy') not in (2, 'Auto_Sell'):
                 continue
             code = payload.get('code') or key_text.split(':')[-1].split('_')[-1]
             acc_id = payload.get('acc_id')
@@ -159,7 +154,7 @@ def _build_positions(ust, r, stocks, sell_status, acct_name_fn, today_buy_codes=
 
     trade_hold = []
     past_hold = []
-    for d in ust['userposition'].find({'cur_vol': {'$gt': 0}}):
+    for d in ust['userposition'].find({'$or': [{'cur_vol': {'$gt': 0}}, {'init_vol': {'$gt': 0}}]}):
         code = d['code']
         market = d.get('market', 2)
         last   = _last_pr(r, code, market)
@@ -212,8 +207,6 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
 
     asset_list = list(ust['userasset'].find())
     asset_map  = {d['account_id']: d for d in asset_list}
-
-    _cold_start_stream(r, set())
 
     buy_orders_all = list(ust['userorder'].find({'side': 1}))
     orders_by_code: dict = defaultdict(list)

@@ -24,7 +24,7 @@ if not _logger.handlers:
 def _local_ip() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(('47.107.144.129', 6370))
+        s.connect(('111.9.14.34', 6370))
         ip = s.getsockname()[0]
         s.close()
         return ip
@@ -94,6 +94,7 @@ def set_status(code: str, status, **extra) -> bool:
                 data[account] = status
                 pipe.multi()
                 pipe.set(key, json.dumps(data, ensure_ascii=False))
+                pipe.expire(key, 86400)  # 24h TTL
                 pipe.execute()
                 print(f'[ctrl.status] SET {key}[{account}] => {status}')
                 return True
@@ -157,6 +158,7 @@ def clear_status(code: str, acc_id=None, op_type=None, account=None) -> bool:
         data.pop(label, None)
         if data:
             _get().set(key, json.dumps(data, ensure_ascii=False))
+            _get().expire(key, 86400)  # 24h TTL
         else:
             _get().delete(key)
         print(f'[ctrl.status] DEL {key}[{label}]')
@@ -172,7 +174,7 @@ def send(payload: dict, key: str = 'ctrl:trade:switch'):  # 发指令到 Redis �
     ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
     try:
         _get().lpush(key, json.dumps(payload, ensure_ascii=False))
-        _get().expire(key, 43200)  # 12h TTL
+        _get().expire(key, 86400)  # 24h TTL
         line = f'{ts} | ip={_LOCAL_IP} | {json.dumps(payload, ensure_ascii=False)}'
         _logger.info(line)
         print(f'[ctrl] {line}')
@@ -181,3 +183,21 @@ def send(payload: dict, key: str = 'ctrl:trade:switch'):  # 发指令到 Redis �
         _logger.error(err_line)
         print(f'[warn] ctrl.send failed: {e}')
         _r_ctrl = None  # 置 None 使下次调用 _get() 自动重新建连
+
+
+def daily_reset_redis():
+    """每天早上清空 Redis db=2 中的控制状态和指令队列。"""
+    global _r_ctrl
+    try:
+        r = _get()
+        count = 0
+        for key in r.scan_iter('op:status:*', count=500):
+            r.delete(key)
+            count += 1
+        r.delete('ctrl:trade:switch')
+        print(f'[daily_reset] Redis db=2 已清空（{count} 个状态键 + 指令队列）')
+        return True
+    except Exception as e:
+        print(f'[warn] daily_reset_redis failed: {e}')
+        _r_ctrl = None
+        return False

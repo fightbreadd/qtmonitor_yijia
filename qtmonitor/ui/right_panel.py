@@ -12,7 +12,7 @@ from widgets.sell_panel import SellPanel
 
 
 class RightPanel(QWidget):
-    def __init__(self, trade_hold, past_hold, usr_asset, buy_ordin, sell_ordin, sell_stock, parent=None):
+    def __init__(self, trade_hold, past_hold, usr_asset, buy_ordin, sell_ordin, sell_stock, parent=None, ws_client=None):
         super().__init__(parent)
         self.setObjectName("rightPanel")
         self.trade_hold = trade_hold
@@ -21,6 +21,7 @@ class RightPanel(QWidget):
         self.buy_ordin  = buy_ordin
         self.sell_ordin = sell_ordin
         self.sell_stock = sell_stock
+        self.ws_client  = ws_client
         self._active_top = "hold_today"
         self._today_sort_key = None
         self._today_sort_asc = True
@@ -159,13 +160,13 @@ class RightPanel(QWidget):
         return name[:idx].strip() if idx != -1 else name
 
     def _build_asset_table(self):
-        headers = ["账号名称","可用资金（万）","总资产（万）"]
+        headers = ["账号名称","总资产（万）","可用资金（万）"]
         t = self._make_table(headers)
         for row_data in sorted(self.usr_asset, key=self._asset_sort_key):
             r = t.rowCount(); t.insertRow(r)
             self._add_item(t, r, 0, row_data["usr"])
-            self._add_item(t, r, 1, str(row_data["avail_asset"]))
-            self._add_item(t, r, 2, str(row_data["avail_fund"]))
+            self._add_item(t, r, 1, str(row_data["avail_fund"]))
+            self._add_item(t, r, 2, str(row_data["avail_asset"]))
         hdr = t.horizontalHeader()
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -222,7 +223,7 @@ class RightPanel(QWidget):
         stlay.addWidget(btn_sell); stlay.addStretch()
         self._sell_panel = SellPanel(self.sell_stock, self.past_hold)
         sell_list_header = QWidget()
-        sell_list_header.setStyleSheet("background-color:#192533;padding:3px 8px;")
+        sell_list_header.setStyleSheet("background-color:#101c26;padding:3px 8px;")
         slhlay = QHBoxLayout(sell_list_header); slhlay.setContentsMargins(8, 3, 8, 3)
         title_lbl = QLabel("卖委托列表"); title_lbl.setObjectName("sectionTitle")
         check = QCheckBox(); check.setChecked(True)
@@ -276,7 +277,9 @@ class RightPanel(QWidget):
         self._filter_past_hold(self._cb_past_hold.isChecked())
 
     def _refill_past_hold(self, data):
-        t = self.page_hold_past; t.setUpdatesEnabled(False); t.setRowCount(0)
+        t = self.page_hold_past
+        scroll_val = t.verticalScrollBar().value()
+        t.setUpdatesEnabled(False); t.setRowCount(0)
         for row_data in data:
             r = t.rowCount(); t.insertRow(r)
             self._add_item(t, r, 0, row_data["usr"])
@@ -299,6 +302,7 @@ class RightPanel(QWidget):
             self._bind_sell_toggle(op_btn, _acc, _cod, row_data)
             t.setCellWidget(r, 7, self._wrap_widget(op_btn))
         t.setUpdatesEnabled(True)
+        t.verticalScrollBar().setValue(scroll_val)
         t.resizeColumnToContents(0)
 
     def _on_past_hold_click(self, row, _col):
@@ -323,15 +327,35 @@ class RightPanel(QWidget):
             print(f"[warn] 右侧面板手动刷新失败: {e}")
 
     def _start_db_refresh(self):
+        if self.ws_client:
+            # WebSocket 模式：注册回调，不再本地直连 MongoDB
+            self.ws_client.on("refresh", self._on_ws_refresh)
+            print("[OK] RightPanel 已注册 WebSocket 回调")
+            return
+
+        # 本地直连模式（fallback）
         try:
-            from data.db_client import make_redis, make_mongo
-            self._r  = make_redis(); self._mc = make_mongo(); self._r.ping()
+            from data.connection_pool import get_redis, get_mongo
+            self._r  = get_redis(); self._mc = get_mongo(); self._r.ping()
             from PyQt6.QtCore import QThread, pyqtSignal
             outer = self
             class _Worker(QThread):
                 done = pyqtSignal(list, list, list, list, list)
                 def run(self):
                     while not self.isInterruptionRequested():
+                        # 健康检查与自动重连
+                        try:
+                            outer._r.ping()
+                            outer._mc['UST_Cloud'].command('ping')
+                        except Exception:
+                            try:
+                                from data.connection_pool import get_redis, get_mongo
+                                outer._r = get_redis()
+                                outer._mc = get_mongo()
+                            except Exception as e:
+                                print(f"[warn] refresh worker reconnect failed: {e}")
+                                self.msleep(5000)
+                                continue
                         try:
                             from data.live_data import refresh_orders
                             self.done.emit(*refresh_orders(outer._r, outer._mc))
@@ -344,6 +368,15 @@ class RightPanel(QWidget):
             print("[OK] RightPanel 定时刷新已启动（5s，后台线程）")
         except Exception as e:
             print(f"[warn] RightPanel 数据库连接失败，右侧面板不自动刷新: {e}")
+
+    def _on_ws_refresh(self, data):
+        """WebSocket refresh 消息回调。"""
+        buy   = data.get("buy", [])
+        sell  = data.get("sell", [])
+        trade = data.get("trade", [])
+        past  = data.get("past", [])
+        asset = data.get("asset", [])
+        self._apply_refresh(buy, sell, trade, past, asset)
 
     def _apply_refresh(self, buy, sell, trade, past, asset):
         self.buy_ordin = buy; self.sell_ordin = sell
@@ -364,6 +397,7 @@ class RightPanel(QWidget):
         self._filter_past_hold(self._cb_past_hold.isChecked())
 
     def _refill_order_table(self, table, data, show_traded):
+        scroll_val = table.verticalScrollBar().value()
         table.setUpdatesEnabled(False); table.setRowCount(0)
         for row_data in data:
             r = table.rowCount(); table.insertRow(r)
@@ -381,23 +415,20 @@ class RightPanel(QWidget):
             self._add_item(table, r, 5, f'{row_data["price"]:.2f}')
             self._add_item(table, r, 6, str(row_data["local_id"]))
             if row_data.get("cancelable"):
-                already_sent = str(row_data.get("local_id", "")) in self._cancelled_order_ids
-                btn = QPushButton("已撤单" if already_sent else "撤单")
-                btn.setObjectName("btnTableCancelSent" if already_sent else "btnTableCancel")
-                btn.setStyleSheet(
-                    "background-color:#1565c0;color:#90caf9;border:none;border-radius:3px;padding:2px 8px;font-size:11px;"
-                    if already_sent else
-                    "background-color:#c0392b;color:white;border:none;border-radius:3px;padding:2px 8px;font-size:11px;"
-                )
+                btn = QPushButton("撤单")
+                btn.setObjectName("btnTableCancel")
+                btn.setStyleSheet("background-color:#c0392b;color:white;border:none;border-radius:3px;padding:2px 8px;font-size:11px;")
                 btn.setFixedHeight(22)
                 self._bind_order_cancel(btn, row_data)
                 table.setCellWidget(r, 7, self._wrap_widget(btn))
             else:
                 self._add_item(table, r, 7, "-")
         table.setUpdatesEnabled(True)
+        table.verticalScrollBar().setValue(scroll_val)
         table.resizeColumnToContents(0)
 
     def _refill_hold_table(self, table, data, show_op):
+        scroll_val = table.verticalScrollBar().value()
         table.setUpdatesEnabled(False); table.setRowCount(0)
         for row_data in data:
             r = table.rowCount(); table.insertRow(r)
@@ -422,27 +453,66 @@ class RightPanel(QWidget):
                 self._bind_sell_toggle(op_btn, _acc, _cod, row_data)
                 table.setCellWidget(r, 7, self._wrap_widget(op_btn))
         table.setUpdatesEnabled(True)
+        table.verticalScrollBar().setValue(scroll_val)
         table.resizeColumnToContents(0)
 
     def _refill_asset_table(self, table, data):
+        scroll_val = table.verticalScrollBar().value()
         table.setUpdatesEnabled(False); table.setRowCount(0)
         for row_data in sorted(data, key=self._asset_sort_key):
             r = table.rowCount(); table.insertRow(r)
             self._add_item(table, r, 0, row_data["usr"])
-            self._add_item(table, r, 1, str(row_data["avail_asset"]))
-            self._add_item(table, r, 2, str(row_data["avail_fund"]))
+            self._add_item(table, r, 1, str(row_data["avail_fund"]))
+            self._add_item(table, r, 2, str(row_data["avail_asset"]))
         table.setUpdatesEnabled(True)
+        table.verticalScrollBar().setValue(scroll_val)
         table.resizeColumnToContents(0)
 
     @staticmethod
     def _ask_white(parent, title, text):
         msg = QMessageBox(parent)
-        msg.setWindowTitle(title); msg.setText(text)
-        msg.setIcon(QMessageBox.Icon.Question)
-        msg.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
-        msg.setDefaultButton(QMessageBox.StandardButton.Ok)
-        msg.setStyleSheet("QMessageBox{background-color:white;} QLabel{color:#333;font-size:13px;} QPushButton{background:#f0f0f0;color:#333;border:1px solid #bbb;border-radius:3px;padding:4px 16px;min-width:60px;} QPushButton:hover{background:#e0e0e0;} QPushButton:default{background:#1565c0;color:white;border:none;} QPushButton:default:hover{background:#0d47a1;}")
-        return msg.exec() == QMessageBox.StandardButton.Ok
+        msg.setWindowTitle(title)
+        msg.setText(text)
+        msg.setIcon(QMessageBox.Icon.Warning)
+
+        cancel_btn = msg.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        ok_btn = msg.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+        msg.setDefaultButton(ok_btn)
+
+        msg.setStyleSheet("""
+            QMessageBox {
+                background-color: #ffffff;
+            }
+            QLabel {
+                color: #606266;
+                font-size: 14px;
+            }
+            QPushButton {
+                background-color: #ffffff;
+                color: #606266;
+                border: 1px solid #dcdfe6;
+                border-radius: 4px;
+                padding: 8px 20px;
+                font-size: 13px;
+                min-width: 60px;
+            }
+            QPushButton:hover {
+                background-color: #ecf5ff;
+                color: #409eff;
+                border-color: #c6e2ff;
+            }
+            QPushButton[default="true"] {
+                background-color: #409eff;
+                color: #ffffff;
+                border-color: #409eff;
+            }
+            QPushButton[default="true"]:hover {
+                background-color: #66b1ff;
+                border-color: #66b1ff;
+            }
+        """)
+        msg.exec()
+        return msg.clickedButton() == ok_btn
 
     @staticmethod
     def _warn_white(parent, title, text):
@@ -466,10 +536,10 @@ class RightPanel(QWidget):
             if _aid and _cod:
                 _set_status(
                     code=_cod,
-                    status=0 if closing else "pending",
+                    status=0 if closing else 1,
                     acc_id=_aid,
                     account=self._base_name(row_data.get("usr", "")) if row_data else _aid,
-                    strategy=2,
+                    strategy="Auto_Sell",
                     sell_type=sell_type,
                     action_type="toggle",
                     source="past_hold"
@@ -484,31 +554,41 @@ class RightPanel(QWidget):
             btn.style().unpolish(btn); btn.style().polish(btn)
         btn.clicked.connect(on_click)
 
+    def daily_reset(self):
+        self._cancelled_order_ids.clear()
+        self._sell_toggle_states.clear()
+        self._today_sort_key = None
+        self._today_sort_asc = True
+        self._past_sort_key = None
+        self._past_sort_asc = True
+        self._sell_panel.daily_reset()
+
     def _bind_order_cancel(self, btn, row_data):
         acc_id   = row_data.get("acc_id")
         code     = row_data.get("code", "")
         order_id = str(row_data.get("local_id", ""))
+        usr      = row_data.get("usr", "")
+        codename = row_data.get("codename", "")
+        price    = row_data.get("price", 0)
+        vol      = row_data.get("notradevol", 0)
         def on_click():
-            if btn.text() == "已撤单":
-                self._cancelled_order_ids.discard(order_id)
-                btn.setText("撤单"); btn.setObjectName("btnTableCancel")
-                btn.setStyleSheet("background-color:#c0392b;color:white;border:none;border-radius:3px;padding:2px 8px;font-size:11px;")
-                return
             from widgets.settings_dialog import load_settings
             if load_settings().get("confirm_cancel", True):
-                if not RightPanel._ask_white(btn, "撤单确认", "确认撤单吗？"):
+                msg = QMessageBox(self)
+                msg.setWindowTitle("撤单确认")
+                msg.setText(f"账号：{usr}\n股票：{codename}\n价格：{price:.2f}\n数量：{vol}\n报单编号：{order_id}")
+                msg.setIcon(QMessageBox.Icon.Information)
+                msg.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+                msg.setDefaultButton(QMessageBox.StandardButton.Ok)
+                msg.setStyleSheet(
+                    "QMessageBox{background-color:white;}"
+                    "QLabel{color:#333;font-size:13px;}"
+                    "QPushButton{background:#f0f0f0;color:#333;border:1px solid #bbb;border-radius:3px;padding:4px 16px;min-width:60px;}"
+                    "QPushButton:hover{background:#e0e0e0;}"
+                    "QPushButton:default{background:#1565c0;color:white;border:none;}"
+                    "QPushButton:default:hover{background:#0d47a1;}"
+                )
+                if msg.exec() != QMessageBox.StandardButton.Ok:
                     return
             _send_ctrl({"acc_id": acc_id, "code": code, "strategy": 3, "cancel_type": 2, "open": 1, "order_id": order_id})
-            _set_status(
-                code=code,
-                status="pending", acc_id=acc_id,
-                account=self._base_name(row_data.get("usr", "")), strategy=3,
-                cancel_type=2,
-                action_type="cancel_order",
-                source="order_table",
-                order_id=order_id
-            )
-            self._cancelled_order_ids.add(order_id)
-            btn.setText("已撤单"); btn.setObjectName("btnTableCancelSent")
-            btn.setStyleSheet("background-color:#1565c0;color:#90caf9;border:none;border-radius:3px;padding:2px 8px;font-size:11px;")
         btn.clicked.connect(on_click)
