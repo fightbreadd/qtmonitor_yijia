@@ -1,78 +1,91 @@
 @echo off
-chcp 65001 >nul
-title qtmonitor æ‰“åŒ…è„šæœ¬
+cd /d "%~dp0"
+
+REM ËùÓĞÊä³öĞ´ÈëÈÕÖ¾£¬·½±ãË«»÷ÔËĞĞÉÁÍËÊ±ÅÅ´í
+set "LOG=%~dp0build_debug.log"
+call :main > "%LOG%" 2>&1
+set "EXITCODE=%errorlevel%"
+
+echo.
+if %EXITCODE% neq 0 (
+    echo [´íÎó] ´ò°üÊ§°Ü£¡ÍË³öÂë: %EXITCODE%
+) else (
+    echo [Íê³É] ´ò°ü³É¹¦
+)
+echo ÍêÕûÈÕÖ¾: %LOG%
+type "%LOG%"
+pause
+exit /b %EXITCODE%
+
+:main
+title qtmonitor ´ò°ü½Å±¾
 echo ==========================================
-echo   qtmonitor Windows æ‰“åŒ…è„šæœ¬
+echo   qtmonitor Windows ´ò°ü½Å±¾
 echo ==========================================
 echo.
 
-REM æ£€æŸ¥ Python
+REM ¼ì²é Python
 python --version >nul 2>&1
 if errorlevel 1 (
-    echo [é”™è¯¯] æœªæ£€æµ‹åˆ° Pythonï¼
-    echo è¯·è®¿é—® https://www.python.org/downloads/ å®‰è£… Python 3.10+
-    echo å®‰è£…æ—¶åŠ¡å¿…å‹¾é€‰ "Add Python to PATH"
-    pause
+    echo [´íÎó] Î´¼ì²âµ½ Python£¡
+    echo Çë·ÃÎÊ https://www.python.org/downloads/ °²×° Python 3.10+
+    echo °²×°Ê±Îñ±Ø¹´Ñ¡ "Add Python to PATH"
     exit /b 1
 )
-for /f "tokens=*" %%a in ('python --version') do echo [OK] æ£€æµ‹åˆ°: %%a
+for /f "tokens=*" %%a in ('python --version') do echo [OK] ¼ì²âµ½: %%a
 
-REM æ£€æŸ¥ pip
+REM ¼ì²é pip
 pip --version >nul 2>&1
 if errorlevel 1 (
-    echo [é”™è¯¯] æœªæ£€æµ‹åˆ° pipï¼
-    pause
+    echo [´íÎó] Î´¼ì²âµ½ pip£¡
     exit /b 1
 )
 
-REM å®‰è£… PyInstaller
-echo [1/4] æ£€æŸ¥ PyInstaller ...
+REM °²×° PyInstaller
+echo [1/4] ¼ì²é PyInstaller ...
 pip show pyinstaller >nul 2>&1
 if errorlevel 1 (
-    echo         æ­£åœ¨å®‰è£… PyInstaller ...
+    echo         ÕıÔÚ°²×° PyInstaller ...
     pip install pyinstaller
     if errorlevel 1 (
-        echo [é”™è¯¯] PyInstaller å®‰è£…å¤±è´¥ï¼
-        pause
+        echo [´íÎó] PyInstaller °²×°Ê§°Ü£¡
         exit /b 1
     )
 ) else (
-    echo         PyInstaller å·²å®‰è£…
+    echo         PyInstaller ÒÑ°²×°
 )
 
-REM å®‰è£…é¡¹ç›®ä¾èµ–
-echo [2/4] å®‰è£…é¡¹ç›®ä¾èµ– ...
+REM °²×°ÏîÄ¿ÒÀÀµ
+echo [2/4] °²×°ÏîÄ¿ÒÀÀµ ...
 if exist requirements.txt (
     pip install -r requirements.txt
     if errorlevel 1 (
-        echo [é”™è¯¯] ä¾èµ–å®‰è£…å¤±è´¥ï¼
-        pause
+        echo [´íÎó] ÒÀÀµ°²×°Ê§°Ü£¡
         exit /b 1
     )
 ) else (
-    echo         æœªæ‰¾åˆ° requirements.txtï¼Œè·³è¿‡
+    echo         Î´ÕÒµ½ requirements.txt£¬Ìø¹ı
 )
 
-REM æ¸…ç†æ—§æ„å»º
-echo [3/4] æ¸…ç†æ—§æ„å»º ...
+REM ÇåÀí¾É¹¹½¨
+echo [3/4] ÇåÀí¾É¹¹½¨ ...
 if exist build rmdir /s /q build
 if exist dist  rmdir /s /q dist
 
-REM æ‰§è¡Œæ‰“åŒ…
-echo [4/4] å¼€å§‹æ‰“åŒ… ...
+REM Ö´ĞĞ´ò°ü
+echo [4/4] ¿ªÊ¼´ò°ü ...
 pyinstaller qtmonitor.spec --clean
 
 if errorlevel 1 (
     echo.
-    echo [é”™è¯¯] æ‰“åŒ…å¤±è´¥ï¼è¯·æŸ¥çœ‹ä¸Šæ–¹æŠ¥é”™ä¿¡æ¯ã€‚
-    pause
+    echo [´íÎó] ´ò°üÊ§°Ü£¡Çë²é¿´ÉÏ·½±¨´íĞÅÏ¢¡£
     exit /b 1
 )
 
 echo.
 echo ==========================================
-echo   æ‰“åŒ…å®Œæˆï¼
-echo   è¾“å‡ºç›®å½•: dist\qtmonitor\
-echo   å¯æ‰§è¡Œæ–‡ä»¶: dist\qtmonitor\qtmonitor.exe
+echo   ´ò°üÍê³É£¡
+echo   Êä³öÄ¿Â¼: dist\qtmonitor\
+echo   ¿ÉÖ´ĞĞÎÄ¼ş: dist\qtmonitor\qtmonitor.exe
 echo ==========================================
-pause
+exit /b 0

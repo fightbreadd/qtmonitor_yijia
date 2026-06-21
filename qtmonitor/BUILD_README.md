@@ -87,3 +87,29 @@ A: PyInstaller 打包的 exe 有时会被误报。可尝试：
 - 使用 `--onefile` 换成 `--onedir` 模式
 - 对 exe 进行代码签名
 - 将输出目录加入杀毒软件白名单
+
+
+
+## VNC 远程查看界面
+
+```bash
+# 本机建立 SSH 隧道
+ssh -L 5900:localhost:5900 mg_ubt24
+
+# 然后用 VNC 客户端连接 localhost:5900
+```
+
+
+# 1. 进入目录
+cd /home/mgadmin/qtmonitor
+
+# 2. 关闭旧进程
+pkill -f "python.*main.py"
+
+# 3. 确认已关闭
+ps aux | grep "main.py" | grep -v grep
+
+# 4. 重新启动（后台运行，日志输出到 /tmp/qtmonitor.log）
+DISPLAY=:99 ./venv/bin/python main.py &> /tmp/qtmonitor.log &
+
+

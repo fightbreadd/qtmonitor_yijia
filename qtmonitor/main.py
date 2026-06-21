@@ -41,7 +41,8 @@ def main():
     init_data = None
     try:
         from data.websocket_client import WSClient
-        ws = WSClient("ws://111.9.14.34:8765")
+        ws_url = os.environ.get("QTMONITOR_WS_URL", "wss://127.0.0.1:8765")
+        ws = WSClient(ws_url)
         ws.connect()
         init_data = ws.wait_for_init(timeout=10)
         if init_data:

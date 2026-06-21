@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                              QSplitter, QComboBox, QDoubleSpinBox, QSpinBox,
                              QRadioButton, QButtonGroup, QCheckBox, QSizePolicy,
                              QMenu, QAbstractSpinBox, QMessageBox)
-from PyQt6.QtCore import Qt, QSize, QTimer
+from PyQt6.QtCore import Qt, QSize, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont
 from widgets.state_badge import StateBadge
 from data.ctrl import send as _send_ctrl, set_status as _set_status
@@ -12,6 +12,8 @@ from widgets.sell_panel import SellPanel
 
 
 class RightPanel(QWidget):
+    _ws_refresh = pyqtSignal(dict)
+
     def __init__(self, trade_hold, past_hold, usr_asset, buy_ordin, sell_ordin, sell_stock, parent=None, ws_client=None):
         super().__init__(parent)
         self.setObjectName("rightPanel")
@@ -29,6 +31,7 @@ class RightPanel(QWidget):
         self._past_sort_asc = True
         self._sell_toggle_states = {}
         self._cancelled_order_ids = set()  # local_id已发撤单，刷新时保留状态
+        self._ws_refresh.connect(self._on_ws_refresh)
         self._build()
         self._start_db_refresh()
 
@@ -329,7 +332,7 @@ class RightPanel(QWidget):
     def _start_db_refresh(self):
         if self.ws_client:
             # WebSocket 模式：注册回调，不再本地直连 MongoDB
-            self.ws_client.on("refresh", self._on_ws_refresh)
+            self.ws_client.on("refresh", self._ws_refresh.emit)
             print("[OK] RightPanel 已注册 WebSocket 回调")
             return
 

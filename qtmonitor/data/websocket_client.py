@@ -1,8 +1,28 @@
 import json
+import os
+import ssl
 import threading
 import time
 
 import websocket
+
+from utils.resource_path import resource_path
+
+
+def _make_ssl_options(url: str):
+    """为 wss:// 构造 sslopt。自签名证书默认跳过服务端主机名校验。"""
+    if not url.startswith("wss://"):
+        return None
+    cert_path = resource_path("ssl/ws/server.crt")
+    if os.path.isfile(cert_path):
+        return {
+            "ca_certs": cert_path,
+            "cert_reqs": ssl.CERT_REQUIRED,
+            "check_hostname": False,
+        }
+    # 未找到证书时降级为加密但不校验（仅用于开发/测试）
+    print(f"[ws client] warn: wss cert not found at {cert_path}, skip verification")
+    return {"cert_reqs": ssl.CERT_NONE}
 
 
 class WSClient:
@@ -11,7 +31,7 @@ class WSClient:
     连接服务端接收实时数据推送，支持断线自动重连。
     """
 
-    def __init__(self, url="ws://111.9.14.34:8765"):
+    def __init__(self, url="wss://127.0.0.1:8765"):
         self.url = url
         self.ws = None
         self.thread = None
@@ -63,12 +83,14 @@ class WSClient:
         def on_error(ws, error):
             print(f"[ws client] error: {error}")
 
+        sslopt = _make_ssl_options(self.url)
         self.ws = websocket.WebSocketApp(
             self.url,
             on_open=on_open,
             on_message=on_message,
             on_error=on_error,
             on_close=on_close,
+            sslopt=sslopt,
         )
         self.thread = threading.Thread(target=self.ws.run_forever)
         self.thread.daemon = True

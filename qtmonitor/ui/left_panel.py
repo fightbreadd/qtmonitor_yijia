@@ -81,6 +81,7 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
                 for code, code_orders in orders_by_code.items():
                     info   = self._stocks.get(code, {})
                     market = info.get("market", 2)
+                    uplimit = info.get("uplimit_pr", 0.0)
                     remain = sum(o.get("residual_vol", 0) for o in code_orders)
                     unique_accts = {o["account_id"] for o in code_orders}
                     fund = sum(asset_map.get(aid, {}).get("useable_amt", 0)
@@ -108,13 +109,21 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
                             if hand not in usr_vols_detail[name]:
                                 usr_vols_detail[name].append(hand)
                     prefix = "SH" if market == 1 else "SZ"
+                    # 如果本地 stream 缓存里已有该 code 的 snap，一并带给卡片
+                    from data.live_data import get_stream_cache
+                    cached_vol50 = (get_stream_cache("SZticksnap", code)
+                                    or get_stream_cache("SHticksnap", code))
+
+                    # 新增：检查可撤订单中是否存在委托价格等于涨停价的订单
+                    order_prices = {o.get("price", 0.0) for o in code_orders if o.get("price", 0.0) > 0}
+                    has_limit_order = any(abs(p - uplimit) < 1e-6 for p in order_prices) if uplimit > 0 and order_prices else False
 
                     result[code] = {
                         "full_key":          f"{prefix}{code}",
                         "name":              info.get("name", code),
                         "uplimit":           info.get("uplimit_pr", 0.0),
                         "canceloff":         False,
-                        "List50":            [],
+                        "List50":            cached_vol50 or [],
                         "usr_label":         usr_label,
                         "fund":              fund,
                         "remain":            remain,
@@ -126,6 +135,7 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
                         "usr_vols":          list(usr_vols),
                         "usr_vols_detail":   usr_vols_detail,
                         "acc_ids":           list(unique_accts),
+                        "has_limit_order":   has_limit_order,
                     }
 
                 self.refreshed.emit(result, {})
@@ -183,6 +193,8 @@ class _StreamWorker(QThread):  # 每 100ms xread Redis tick stream，驱动五�
                             if not code or code in _TEST_CODES:
                                 continue
                             vols = msg.get("vol_list", [])
+                            from data.live_data import update_stream_cache
+                            update_stream_cache(stream_key, code, vols)
                             self.snap_update.emit(code, vols)
                             if code not in self._seen_codes:
                                 self._seen_codes.add(code)
@@ -207,6 +219,8 @@ class _StreamWorker(QThread):  # 每 100ms xread Redis tick stream，驱动五�
                             if not code or code in _TEST_CODES:
                                 continue
                             qx_list = msg.get("vol_list", [])
+                            from data.live_data import update_stream_cache
+                            update_stream_cache(stream_key, code, qx_list)
                             self.stream_update.emit(code, qx_list)
                             if code not in self._seen_codes:
                                 self._seen_codes.add(code)
@@ -221,6 +235,9 @@ class _StreamWorker(QThread):  # 每 100ms xread Redis tick stream，驱动五�
 
 
 class LeftPanel(QWidget):
+    _ws_tick   = pyqtSignal(dict)
+    _ws_orders = pyqtSignal(dict)
+
     def __init__(self, user_info: dict, ord_msg_inline: dict, parent=None, ws_client=None):
         super().__init__(parent)
         self.user_info      = user_info
@@ -243,6 +260,9 @@ class LeftPanel(QWidget):
         self._no_user_since: dict = {}
         # 已经因无用户数据被隐藏过期的 code，除非有新订单否则不再显示
         self._expired_codes: set = set()
+
+        self._ws_tick.connect(self._on_ws_tick)
+        self._ws_orders.connect(self._on_ws_orders)
 
         self._build()
         self._connect_workers()
@@ -267,7 +287,10 @@ class LeftPanel(QWidget):
                         continue
                     if code not in seen_in_stream:
                         ts_epoch = int(entry_id.split("-")[0]) / 1000.0
-                        seen_in_stream[code] = (msg.get("vol_list", []), ts_epoch)
+                        vols = msg.get("vol_list", [])
+                        seen_in_stream[code] = (vols, ts_epoch)
+                        from data.live_data import update_stream_cache
+                        update_stream_cache(stream_key, code, vols)
 
                 for code, (vols, ts) in seen_in_stream.items():
                     # 保留两个 stream 中最新的时间戳
@@ -288,8 +311,8 @@ class LeftPanel(QWidget):
     def _connect_workers(self):
         if self.ws_client:
             # WebSocket 模式：注册回调，不再本地直连 Redis/MongoDB
-            self.ws_client.on("tick", self._on_ws_tick)
-            self.ws_client.on("orders", self._on_ws_orders)
+            self.ws_client.on("tick", self._ws_tick.emit)
+            self.ws_client.on("orders", self._ws_orders.emit)
             self._expire_timer = QTimer(self)
             self._expire_timer.timeout.connect(self._expire_no_user_cards)
             self._expire_timer.start(2000)
@@ -342,6 +365,15 @@ class LeftPanel(QWidget):
 
     # ── slots ──────────────────────────────────────────────────────────────
 
+    def _has_redis_tick_data(self, code: str) -> bool:
+        """检查 Redis 缓存中是否存在该票的五十档或全息数据。"""
+        from data.live_data import get_stream_cache
+        return bool(
+            get_stream_cache("SZticksnap", code)
+            or get_stream_cache("SHticksnap", code)
+            or get_stream_cache("SZtickstream", code)
+        )
+
     def _apply_cancel_refresh(self, orders_data: dict, _unused: dict):  # orders_data 只含 cancelable=True 的订单；不在其中则启动10秒倒计时后隐藏
         from data.ctrl import get_status, set_status
         now = time.time()
@@ -350,6 +382,12 @@ class LeftPanel(QWidget):
             # 有用户数据，清除过期标记和无用户数据倒计时
             self._no_user_since.pop(code, None)
             self._expired_codes.discard(code)
+
+            # 新增过滤：必须同时满足 redis 有五十档/全息数据，且存在委托价等于涨停价的订单才显示卡片
+            if not new_data.get("has_limit_order") or not self._has_redis_tick_data(code):
+                if code in self._card_map:
+                    self._card_map[code].hide()
+                continue
 
             if code in self._card_map:
                 self._card_map[code].update_cancelable_data(new_data)
@@ -466,6 +504,13 @@ class LeftPanel(QWidget):
         code = data.get("code", "")
         vols = data.get("vols", [])
         stream_type = data.get("stream_type", "snap")
+        # 同步写入本地缓存，方便后续 load_all / 刷新复用
+        if stream_type == "snap":
+            cache_key = "SHticksnap" if code.startswith("6") else "SZticksnap"
+        else:
+            cache_key = "SZtickstream"
+        from data.live_data import update_stream_cache
+        update_stream_cache(cache_key, code, vols)
         if stream_type == "snap":
             self._on_snap_update(code, vols)
         else:

@@ -35,6 +35,49 @@ def daily_reset_cache():
     print('[daily_reset] 内存缓存已清空')
 
 
+def update_stream_cache(stream_key: str, code: str, vol_list: list):
+    """把 Redis Stream 读到的数据写入模块级缓存，供 load_all 初始加载使用。"""
+    if not code or not vol_list:
+        return
+    if stream_key not in _STREAM_CACHE:
+        return
+    _STREAM_CACHE[stream_key][code] = list(vol_list)
+
+
+def get_stream_cache(stream_key: str, code: str):
+    """读取 stream 缓存中的某条数据。"""
+    if stream_key not in _STREAM_CACHE:
+        return None
+    return _STREAM_CACHE[stream_key].get(code)
+
+
+def prime_stream_cache(r, count: int = 3000):
+    """启动/初始连接前，从 Redis Stream 历史消息中回填 _STREAM_CACHE。
+
+    这样 load_all() 在冷启动时也能拿到五十档截面数据，避免 ord_msg_inline 为空。
+    """
+    _TEST_LOCAL = {"000001", "600000"}
+    for stream_key in ('SZticksnap', 'SHticksnap', 'SZtickstream'):
+        if stream_key not in _STREAM_CACHE:
+            continue
+        try:
+            # xrevrange 从新到旧遍历；同一个 code 只保留最新一条
+            seen: dict = {}
+            for entry_id, fields in r.xrevrange(stream_key, count=count):
+                msg = json.loads(fields.get("message", "{}"))
+                code = msg.get("code", "")
+                if not code or code in _TEST_LOCAL:
+                    continue
+                if code not in seen:
+                    seen[code] = msg.get("vol_list", [])
+            for code, vols in seen.items():
+                if vols:
+                    _STREAM_CACHE[stream_key][code] = vols
+            print(f'[prime_stream_cache] {stream_key}: 回填 {len(seen)} 个 code')
+        except Exception as e:
+            print(f'[warn] prime_stream_cache {stream_key}: {e}')
+
+
 def _usr(name, market):
     return f"{name}({_MARKET_CN.get(market, '')})"
 

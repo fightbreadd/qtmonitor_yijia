@@ -6,6 +6,7 @@ qtmonitor 服务端入口
 """
 import asyncio
 import json
+import ssl
 import sys
 import os
 
@@ -14,11 +15,28 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import websockets
 
 from server.data_hub import DataHub
+from utils.resource_path import app_dir, resource_path
 
 hub = DataHub()
 
 
-async def handler(websocket, path):
+def _make_ssl_context() -> ssl.SSLContext | None:
+    """根据环境变量决定是否启用 WSS（自签名证书）。"""
+    use_ssl = os.environ.get("QTMONITOR_WS_SSL", "true").lower() in ("1", "true", "yes")
+    if not use_ssl:
+        return None
+    cert_path = resource_path("ssl/ws/server.crt")
+    # 服务端私钥不打包进 exe，放在应用目录的 ssl_server/ 下
+    key_path = os.path.join(app_dir(), "ssl_server", "server.key")
+    if not os.path.isfile(cert_path) or not os.path.isfile(key_path):
+        print(f"[warn] 未找到 WSS 证书 ({cert_path}) 或私钥 ({key_path})，回退到明文 ws://")
+        return None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    return context
+
+
+async def handler(websocket):
     hub.add_client(websocket)
     await hub.send_init(websocket)
     try:
@@ -42,8 +60,10 @@ async def main():
     hub.start_workers()
     host = os.environ.get("QTMONITOR_HOST", "0.0.0.0")
     port = int(os.environ.get("QTMONITOR_PORT", "8765"))
-    async with websockets.serve(handler, host, port):
-        print(f"[server] WebSocket started on ws://{host}:{port}")
+    ssl_context = _make_ssl_context()
+    scheme = "wss" if ssl_context else "ws"
+    async with websockets.serve(handler, host, port, ssl=ssl_context):
+        print(f"[server] WebSocket started on {scheme}://{host}:{port}")
         await asyncio.Future()
 
 

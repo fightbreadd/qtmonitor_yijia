@@ -53,8 +53,10 @@ class DataHub:
             asyncio.run_coroutine_threadsafe(self._broadcast(msg_dict), self.loop)
 
     async def send_init(self, websocket):
-        from data.live_data import load_all
+        from data.live_data import load_all, prime_stream_cache
         try:
+            # 先回填 stream 缓存，保证 load_all 能拿到五十档初始数据
+            prime_stream_cache(self.r, count=3000)
             data = load_all()
             await websocket.send(json.dumps({
                 "type": "init",
@@ -106,6 +108,8 @@ class DataHub:
                             if not code or code in _TEST_CODES:
                                 continue
                             vols = msg.get("vol_list", [])
+                            from data.live_data import update_stream_cache
+                            update_stream_cache(stream_key, code, vols)
                             self.broadcast({
                                 "type": "tick",
                                 "code": code,
@@ -128,6 +132,8 @@ class DataHub:
                             if not code or code in _TEST_CODES:
                                 continue
                             qx_list = msg.get("vol_list", [])
+                            from data.live_data import update_stream_cache
+                            update_stream_cache(stream_key, code, qx_list)
                             self.broadcast({
                                 "type": "tick",
                                 "code": code,
@@ -170,7 +176,7 @@ class DataHub:
                 for o in ust["userorder"].find(
                         {"side": 1, "cancelable": True},
                         {"code": 1, "account_id": 1, "residual_vol": 1,
-                         "vol": 1, "market": 1, "_id": 0}):
+                         "vol": 1, "market": 1, "price": 1, "_id": 0}):
                     code = o.get("code", "")
                     if code and code not in _TEST_CODES:
                         orders_by_code[code].append(o)
@@ -179,6 +185,7 @@ class DataHub:
                 for code, code_orders in orders_by_code.items():
                     info = stocks.get(code, {})
                     market = info.get("market", 2)
+                    uplimit = info.get("uplimit_pr", 0.0)
                     remain = sum(o.get("residual_vol", 0) for o in code_orders)
                     unique_accts = {o["account_id"] for o in code_orders}
                     fund = sum(asset_map.get(aid, {}).get("useable_amt", 0)
@@ -207,12 +214,21 @@ class DataHub:
                                 usr_vols_detail[name].append(hand)
 
                     prefix = "SH" if market == 1 else "SZ"
+                    # 如果 stream 缓存里已有该 code 的 snap，一并带给客户端
+                    from data.live_data import get_stream_cache
+                    cached_vol50 = (get_stream_cache("SZticksnap", code)
+                                    or get_stream_cache("SHticksnap", code))
+
+                    # 新增：检查可撤订单中是否存在委托价格等于涨停价的订单
+                    order_prices = {o.get("price", 0.0) for o in code_orders if o.get("price", 0.0) > 0}
+                    has_limit_order = any(abs(p - uplimit) < 1e-6 for p in order_prices) if uplimit > 0 and order_prices else False
+
                     result[code] = {
                         "full_key": f"{prefix}{code}",
                         "name": info.get("name", code),
                         "uplimit": info.get("uplimit_pr", 0.0),
                         "canceloff": False,
-                        "List50": [],
+                        "List50": cached_vol50 or [],
                         "usr_label": usr_label,
                         "fund": fund,
                         "remain": remain,
@@ -224,6 +240,7 @@ class DataHub:
                         "usr_vols": list(usr_vols),
                         "usr_vols_detail": usr_vols_detail,
                         "acc_ids": list(unique_accts),
+                        "has_limit_order": has_limit_order,
                     }
 
                 self.broadcast({"type": "orders", "orders": result})

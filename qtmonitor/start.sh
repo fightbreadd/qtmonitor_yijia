@@ -2,9 +2,19 @@
 # 启动 qtmonitor（依赖已有的 Xvfb :99）
 
 DISPLAY_NUM=":99"
-LOG="/tmp/qtmonitor.log"
-VNC_LOG="/tmp/x11vnc.log"
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+PYTHON="$APP_DIR/venv/bin/python3"
+
+# 加载本地环境变量（如 MONGO_PASSWORD）
+if [ -f "$APP_DIR/.env" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$APP_DIR/.env"
+    set +a
+fi
+APP_LOG="/tmp/qtmonitor.log"
+SERVER_LOG="/tmp/qtmonitor_server.log"
+VNC_LOG="/tmp/x11vnc.log"
 
 # 确认 Xvfb 在跑
 if ! pgrep -f "Xvfb $DISPLAY_NUM" > /dev/null; then
@@ -13,12 +23,36 @@ if ! pgrep -f "Xvfb $DISPLAY_NUM" > /dev/null; then
     sleep 1
 fi
 
-# 关掉旧的应用进程
-if pgrep -f "python.*main.py" > /dev/null; then
-    echo "[重启] 关闭旧进程..."
-    pkill -f "python.*main.py"
-    sleep 1
-fi
+# 关掉旧的应用进程和服务端进程
+echo "[重启] 关闭旧进程..."
+pkill -f "python.*main.py" 2>/dev/null || true
+pkill -f "python.*server.py" 2>/dev/null || true
+sleep 2
+
+# 释放 8765 端口（防止 TIME_WAIT 或残留）
+for pid in $(lsof -t -i:8765 2>/dev/null); do
+    kill -9 "$pid" 2>/dev/null || true
+done
+sleep 1
+
+# 启动 WebSocket 服务端
+echo "[启动] WebSocket server..."
+PYTHONUNBUFFERED=1 DISPLAY=$DISPLAY_NUM "$PYTHON" -u "$APP_DIR/server.py" > "$SERVER_LOG" 2>&1 &
+SERVER_PID=$!
+
+# 等待服务端端口就绪（最多 10 秒）
+for i in {1..20}; do
+    if ss -tln 2>/dev/null | grep -q ":8765"; then
+        echo "[OK] WebSocket server 已就绪 (pid=$SERVER_PID)"
+        break
+    fi
+    if ! kill -0 $SERVER_PID 2>/dev/null; then
+        echo "[错误] WebSocket server 启动失败，查看日志: $SERVER_LOG"
+        cat "$SERVER_LOG"
+        exit 1
+    fi
+    sleep 0.5
+done
 
 # 启动 x11vnc（如未运行）
 if ! pgrep x11vnc > /dev/null; then
@@ -28,14 +62,16 @@ fi
 
 # 启动应用
 echo "[启动] qtmonitor..."
-DISPLAY=$DISPLAY_NUM "$APP_DIR/venv/bin/python" "$APP_DIR/main.py" &> "$LOG" &
+PYTHONUNBUFFERED=1 DISPLAY=$DISPLAY_NUM "$PYTHON" -u "$APP_DIR/main.py" > "$APP_LOG" 2>&1 &
+APP_PID=$!
 sleep 2
 
-if pgrep -f "python.*main.py" > /dev/null; then
-    echo "[OK] 应用已启动，PID=$(pgrep -f 'python.*main.py')"
+if kill -0 $APP_PID 2>/dev/null; then
+    echo "[OK] 应用已启动，PID=$APP_PID"
     echo "[VNC] 在本机执行: ssh -L 5900:localhost:5900 mg_ubt24"
     echo "      然后 VNC 客户端连接 localhost:5900"
 else
-    echo "[错误] 启动失败，查看日志: cat $LOG"
-    cat "$LOG"
+    echo "[错误] 应用启动失败，查看日志: $APP_LOG"
+    cat "$APP_LOG"
+    exit 1
 fi
