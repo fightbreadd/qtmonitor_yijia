@@ -65,8 +65,8 @@ class SellPanel(QWidget):
         r1lay.setContentsMargins(0, 0, 0, 0)
         r1lay.setSpacing(8)
         r1lay.addWidget(self._lbl("跟盘价"))
-        c1 = QComboBox(); c1.addItems(["买1","买2","买3","买4","买5","买6","买7","买8"]); c1.setFixedWidth(65)
-        r1lay.addWidget(c1)
+        self._follow_combo = QComboBox(); self._follow_combo.addItems(["买1","买2","买3","买4","买5","买6","买7","买8"]); self._follow_combo.setFixedWidth(65)
+        r1lay.addWidget(self._follow_combo)
         r1lay.addWidget(self._lbl("限价"))
         self._sell_sb_price = QDoubleSpinBox()
         self._sell_sb_price.setRange(0, 9999)
@@ -230,9 +230,8 @@ class SellPanel(QWidget):
         if self._auto_sell_active:
             # 取消自动卖
             for aid, account in self._auto_sell_accounts.items():
-                _send_ctrl({"acc_id": aid, "code": code,
-                    "strategy": 2, "sell_type": sell_type, "open": 0,
-                    "stype": self._last_auto_stype})
+                _send_ctrl({"account_id": aid, "code": code,
+                    "strategy": 2, "type": sell_type, "auto": 0, "open": 0})
                 _set_status(
                     code=code, status=0, acc_id=aid,
                     account=account, strategy="Manual_Sell",
@@ -266,10 +265,14 @@ class SellPanel(QWidget):
             aid = row.get("acc_id")
             if aid is not None:
                 account = self._base_name(row.get("usr", ""))
-                total_buy_vol = self._calc_total_buy_vol(row)
-                _send_ctrl({"acc_id": aid, "code": code,
-                    "strategy": 2, "sell_type": sell_type, "open": 1, "stype": st.get("type",""),
-                    "total_buy_vol": total_buy_vol,
+                total_sell_vol = self._calc_total_sell_vol(row)
+                price_fen = int(self._sell_sb_price.value() * 100)
+                follow = self._follow_combo.currentIndex() + 1
+                _send_ctrl({"account_id": aid, "code": code,
+                    "strategy": 2, "type": sell_type, "auto": 0, "open": 1,
+                    "follow": follow,
+                    "price": price_fen,
+                    "vol": total_sell_vol,
                     **self._build_params(st.get("type",""))})
                 _set_status(
                     code=code,
@@ -359,7 +362,7 @@ class SellPanel(QWidget):
         code = self._current_sell_code
         if not code:
             return
-        price = self._sell_sb_fix.value()
+        price_fen = int(self._sell_sb_fix.value() * 100)
         for row in self._past_hold:
             if row.get("code") != code: continue
             if row.get("curvol", 0) <= 0: continue
@@ -372,13 +375,14 @@ class SellPanel(QWidget):
                 else:
                     vol = int(row.get("curvol", 0) * self._sb_pos.value() / 100)
                 _send_ctrl({
-                    "acc_id": aid,
+                    "account_id": aid,
                     "code": code,
                     "strategy": 2,
-                    "sell_type": 0,
-                    "price": price,
-                    "vol": vol,
-                    "open": 1
+                    "type": 0,
+                    "auto": 0,
+                    "open": 1,
+                    "price": price_fen,
+                    "vol": vol
                 })
         # 手动卖为一次性操作，不返回状态到 op，按钮保持"手动卖"
 
@@ -507,8 +511,8 @@ class SellPanel(QWidget):
         self._selected_sell_user = usr
         self._sell_user_btn.setText("全部" if usr is None else usr)
 
-    def _calc_total_buy_vol(self, row):
-        """根据限仓比例和可卖数量计算总买量；1/1时不取整直接全卖，其他情况向上取整到整百；68开头股票有特殊规则"""
+    def _calc_total_sell_vol(self, row):
+        """根据限仓比例和可卖数量计算总卖出量；1/1时不取整直接全卖，其他情况向上取整到整百；68开头股票有特殊规则"""
         sellable = int(row.get('sellable', 0))
         if sellable <= 0:
             return 0
@@ -532,21 +536,23 @@ class SellPanel(QWidget):
     def _param_keys(self, stype):
         if stype == '定时定量':
             return 'each_vol', 'interval_ms'
-        elif stype in ('定时定比例卖出', '封单下降比例'):
+        elif stype == '定时定比例卖出':
             return 'ratio', 'interval_ms'
-        elif stype == '低买一量':
-            return 'b1vol', None
-        elif stype == '委卖跟单':
-            return 'sellvol', None
+        elif stype == '封单下降比例':
+            return 'ratio', 'interval_ms'
+        elif stype in ('低买一量', '委卖跟单'):
+            return None, None
         return 'param1', 'param2'
 
     def _build_params(self, stype):
         k1, k2 = self._param_keys(stype)
         val = self._sb_vol.value()
-        # 低买一量单位是"万股"，转成股
-        if stype == '低买一量':
-            val = val * 10000
-        params = {k1: val}
+        params = {}
+        if k1:
+            # 低买一量单位是"万股"，转成股
+            if stype == '低买一量':
+                val = val * 10000
+            params[k1] = val
         if k2 and self._sb_ms.isVisible():
             params[k2] = self._sb_ms.value()
         return params

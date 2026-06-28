@@ -58,6 +58,7 @@ class MainWindow(QMainWindow):
         from data.live_data import daily_reset_cache
         daily_reset_redis()
         daily_reset_cache()
+        self._left.daily_reset()
         self._right.daily_reset()
         self._refresh_ui()
         print('[daily_reset] 每日初始化完成')

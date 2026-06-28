@@ -16,10 +16,10 @@ APP_LOG="/tmp/qtmonitor.log"
 SERVER_LOG="/tmp/qtmonitor_server.log"
 VNC_LOG="/tmp/x11vnc.log"
 
-# 确认 Xvfb 在跑
+# 确认 Xvfb 在跑；若未运行则用更稳定的参数启动
 if ! pgrep -f "Xvfb $DISPLAY_NUM" > /dev/null; then
     echo "[启动] Xvfb $DISPLAY_NUM ..."
-    Xvfb $DISPLAY_NUM -screen 0 1920x1080x24 &
+    Xvfb $DISPLAY_NUM -ac -noreset +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES -screen 0 1920x1080x24 &
     sleep 1
 fi
 
@@ -27,6 +27,8 @@ fi
 echo "[重启] 关闭旧进程..."
 pkill -f "python.*main.py" 2>/dev/null || true
 pkill -f "python.*server.py" 2>/dev/null || true
+# 同时重启 x11vnc，确保新的共享参数生效
+pkill -9 x11vnc 2>/dev/null || true
 sleep 2
 
 # 释放 8765 端口（防止 TIME_WAIT 或残留）
@@ -54,10 +56,19 @@ for i in {1..20}; do
     sleep 0.5
 done
 
-# 启动 x11vnc（如未运行）
-if ! pgrep x11vnc > /dev/null; then
-    echo "[启动] x11vnc 端口 5900..."
-    x11vnc -display $DISPLAY_NUM -nopw -listen localhost -forever -bg -o "$VNC_LOG"
+# 启动 x11vnc
+# -shared:  允许多个 VNC 客户端同时连接，避免旧连接残留导致新连接被拒绝
+# -forever: 持续监听新连接
+# -noxdamage / -noxfixes: 在 Xvfb 上更稳定，避免部分客户端闪退
+# -cursor arrow: 固定光标，减少光标扩展带来的兼容性问题
+# -listen localhost: 仅本地访问，需通过 SSH 隧道连接
+echo "[启动] x11vnc 端口 5900..."
+x11vnc -display $DISPLAY_NUM -nopw -listen localhost -forever -shared -bg \
+       -noxdamage -noxfixes -cursor arrow -o "$VNC_LOG"
+
+# 清理可能卡住的键盘状态（如 x11vnc 日志里曾出现 key_down=50 Shift_L）
+if command -v xset >/dev/null 2>&1; then
+    DISPLAY=$DISPLAY_NUM xset r on 2>/dev/null || true
 fi
 
 # 启动应用

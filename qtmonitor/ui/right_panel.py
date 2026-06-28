@@ -532,7 +532,7 @@ class RightPanel(QWidget):
             closing = btn.text() == "关闭卖出"
             open_val = 0 if closing else 1
             sell_type = 1 if closing else 2
-            _send_ctrl({"acc_id": acc_id, "code": code, "strategy": 2, "sell_type": sell_type, "open": open_val})
+            _send_ctrl({"account_id": acc_id, "code": code, "strategy": 2, "type": sell_type, "auto": 1, "open": open_val})
             # ── 写入卖出状态表 ──────────────────────────────────────
             _aid = acc_id or ""
             _cod = code or ""
@@ -593,5 +593,5 @@ class RightPanel(QWidget):
                 )
                 if msg.exec() != QMessageBox.StandardButton.Ok:
                     return
-            _send_ctrl({"acc_id": acc_id, "code": code, "strategy": 3, "cancel_type": 2, "open": 1, "order_id": order_id})
+            _send_ctrl({"account_id": acc_id, "code": code, "strategy": 3, "type": 2, "auto": 0, "open": 1, "order_id": order_id})
         btn.clicked.connect(on_click)

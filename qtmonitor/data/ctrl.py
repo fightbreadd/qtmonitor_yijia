@@ -172,6 +172,19 @@ def clear_status(code: str, acc_id=None, op_type=None, account=None) -> bool:
 def send(payload: dict, key: str = 'ctrl:trade:switch'):  # 发指令到 Redis 队列并写审计日志；失败自动重连
     global _r_ctrl
     ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+
+    # 字段名标准化：acc_id -> account_id, sell_type -> type, cancel_type -> type
+    if 'acc_id' in payload and 'account_id' not in payload:
+        payload['account_id'] = payload.pop('acc_id')
+    if 'sell_type' in payload and 'type' not in payload:
+        payload['type'] = payload.pop('sell_type')
+    if 'cancel_type' in payload and 'type' not in payload:
+        payload['type'] = payload.pop('cancel_type')
+
+    # 自动注入 send_time（毫秒级时间字符串）
+    if 'send_time' not in payload:
+        payload['send_time'] = ts
+
     try:
         _get().lpush(key, json.dumps(payload, ensure_ascii=False))
         _get().expire(key, 86400)  # 24h TTL

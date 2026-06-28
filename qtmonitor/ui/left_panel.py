@@ -3,9 +3,10 @@ import time
 import os
 import logging
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
-                             QLabel, QPushButton, QScrollArea, QFrame)
+                             QPushButton, QScrollArea, QFrame)
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from widgets.stock_card import StockCard
+from widgets.buy_panel import BuyPanel
 
 _TEST_CODES  = {"000001", "600000"}
 _STREAM_TTL  = 10    # 与 My_Front _CACHE_TTL_MS=10s 对齐
@@ -313,6 +314,19 @@ class LeftPanel(QWidget):
             # WebSocket 模式：注册回调，不再本地直连 Redis/MongoDB
             self.ws_client.on("tick", self._ws_tick.emit)
             self.ws_client.on("orders", self._ws_orders.emit)
+
+            # 新增：启动时从 Redis 回填 stream 缓存
+            # 否则 orders 消息先到时，_has_redis_tick_data 会因为缓存空而过滤掉卡片
+            try:
+                from data.connection_pool import get_redis
+                from data.live_data import prime_stream_cache
+                r = get_redis()
+                r.ping()
+                prime_stream_cache(r, count=_COLD_COUNT)
+                print("[OK] LeftPanel WebSocket 模式已回填 stream 缓存")
+            except Exception as e:
+                print(f"[warn] LeftPanel WebSocket 模式回填缓存失败: {e}")
+
             self._expire_timer = QTimer(self)
             self._expire_timer.timeout.connect(self._expire_no_user_cards)
             self._expire_timer.start(2000)
@@ -530,6 +544,11 @@ class LeftPanel(QWidget):
         except Exception as e:
             print(f"[warn] 左侧面板手动刷新失败: {e}")
 
+    def daily_reset(self):
+        """每日重置：清空买入面板本地状态缓存。"""
+        if self.buy_area and hasattr(self.buy_area, 'daily_reset'):
+            self.buy_area.daily_reset()
+
     def _build(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -596,10 +615,4 @@ class LeftPanel(QWidget):
         return scroll
 
     def _build_buy_tab(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lbl = QLabel("功能待开发")
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setStyleSheet("color:#546e7a; font-size:14px;")
-        lay.addWidget(lbl)
-        return w
+        return BuyPanel()
