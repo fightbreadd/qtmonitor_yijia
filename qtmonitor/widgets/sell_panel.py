@@ -159,7 +159,11 @@ class SellPanel(QWidget):
         form_inner = QWidget()
         fi_lay = QVBoxLayout(form_inner)
         fi_lay.setContentsMargins(0, 0, 0, 0); fi_lay.setSpacing(4)
-        fi_lay.addWidget(row1); fi_lay.addWidget(row2); fi_lay.addWidget(row3); fi_lay.addWidget(row4)
+        self._auto_sell_hint = QLabel("")
+        self._auto_sell_hint.setObjectName("autoSellHint")
+        self._auto_sell_hint.setWordWrap(True)
+        self._auto_sell_hint.setVisible(False)
+        fi_lay.addWidget(row1); fi_lay.addWidget(row2); fi_lay.addWidget(self._auto_sell_hint); fi_lay.addWidget(row3); fi_lay.addWidget(row4)
         flayout.addWidget(form_inner, 1); flayout.addWidget(btn_col)
 
         lay.addWidget(header); lay.addWidget(form_row)
@@ -208,6 +212,80 @@ class SellPanel(QWidget):
             if row.get("curvol", 0) > 0: return True
         return False
 
+    def _get_target_accounts(self, code):
+        """返回当前选中用户范围内、指定股票的可卖账户 {acc_id: account_name}。"""
+        accounts = {}
+        for row in self._past_hold:
+            if row.get("code") != code:
+                continue
+            if row.get("curvol", 0) <= 0:
+                continue
+            if self._selected_sell_user and self._base_name(row.get("usr", "")) != self._selected_sell_user:
+                continue
+            aid = row.get("acc_id")
+            if aid is not None:
+                accounts[aid] = self._base_name(row.get("usr", ""))
+        return accounts
+
+    def _read_redis_active_accounts(self, code):
+        """只从 Redis 读取当前股票正在自动卖的账户 ID 集合。"""
+        active = set()
+        try:
+            status_info = _get_status(code, op_type="Manual_Sell")
+            if not status_info:
+                return active
+            accounts = status_info.get('accounts', {})
+            if not accounts:
+                return active
+            name_to_id = {}
+            for row in self._past_hold:
+                if row.get("code") == code:
+                    aid = row.get("acc_id")
+                    name = self._base_name(row.get("usr", ""))
+                    if aid is not None:
+                        name_to_id[name] = aid
+                        name_to_id[str(aid)] = aid
+            for acc, st in accounts.items():
+                if st not in (0, '0', False, None, 'off', 'closed'):
+                    aid = name_to_id.get(acc)
+                    if aid is not None:
+                        active.add(aid)
+        except Exception as e:
+            print(f'[warn] read redis active auto sell accounts failed: {e}')
+        return active
+
+    def _get_active_auto_sell_accounts(self, code):
+        """返回当前股票正在自动卖的账户 ID 集合（本地缓存 + Redis）。"""
+        active = set(self._auto_sell_accounts.keys())
+        active.update(self._read_redis_active_accounts(code))
+        return active
+
+    def _update_auto_sell_hint(self):
+        """更新自动卖提示条：显示当前正在执行自动卖的账户。"""
+        code = self._current_sell_code
+        if not code:
+            self._auto_sell_hint.setVisible(False)
+            return
+        active = self._get_active_auto_sell_accounts(code)
+        if not active:
+            self._auto_sell_hint.setVisible(False)
+            return
+        names = []
+        for aid in sorted(active):
+            name = self._auto_sell_accounts.get(aid)
+            if not name:
+                for row in self._past_hold:
+                    if row.get("code") == code and row.get("acc_id") == aid:
+                        name = self._base_name(row.get("usr", ""))
+                        break
+            if name:
+                names.append(name)
+        if names:
+            self._auto_sell_hint.setText(f"当前以下账户正在执行自动卖：{'、'.join(names)}")
+            self._auto_sell_hint.setVisible(True)
+        else:
+            self._auto_sell_hint.setVisible(False)
+
     def _confirm_sell(self, action_desc):
         from widgets.settings_dialog import load_settings
         if not load_settings().get("confirm_sell", True):
@@ -227,9 +305,20 @@ class SellPanel(QWidget):
             return
         idx = self._strategy_combo.currentIndex()
         sell_type = idx + 1 if 0 <= idx < len(self._strategies) else 1
-        if self._auto_sell_active:
-            # 取消自动卖
-            for aid, account in self._auto_sell_accounts.items():
+
+        target_accounts = self._get_target_accounts(code)
+        if not target_accounts:
+            msg = QMessageBox(self); msg.setWindowTitle("仓位不足")
+            msg.setText(f"《{self._sell_name_lbl.text()}》当前选中账户无可卖仓位。")
+            msg.setIcon(QMessageBox.Icon.Warning); msg.setStandardButtons(QMessageBox.StandardButton.Ok)
+            msg.setStyleSheet("QMessageBox{background-color:white;} QLabel{color:#333;font-size:13px;} QPushButton{background:#f0f0f0;color:#333;border:1px solid #bbb;border-radius:3px;padding:4px 16px;min-width:60px;} QPushButton:hover{background:#e0e0e0;}"); msg.exec(); return
+
+        active_accounts = self._get_active_auto_sell_accounts(code)
+        selected_active = {aid: name for aid, name in target_accounts.items() if aid in active_accounts}
+
+        # 当前选中账户全部已在运行 -> 停止
+        if len(selected_active) == len(target_accounts):
+            for aid, account in selected_active.items():
                 _send_ctrl({"account_id": aid, "code": code,
                     "strategy": 2, "type": sell_type, "auto": 0, "open": 0})
                 _set_status(
@@ -238,59 +327,69 @@ class SellPanel(QWidget):
                     sell_type=sell_type, action_type="cancel_auto_sell",
                     source="sell_panel", stype=self._last_auto_stype
                 )
-            self._auto_sell_active = False
-            self._auto_sell_accounts.clear()
-            self._last_auto_stype = ""
-            self._btn_auto.setText("自动卖")
-            self._btn_auto.setProperty("closing", "false")
-            self._btn_auto.style().unpolish(self._btn_auto)
-            self._btn_auto.style().polish(self._btn_auto)
+                self._auto_sell_accounts.pop(aid, None)
+            if not self._auto_sell_accounts:
+                self._auto_sell_active = False
+                self._last_auto_stype = ""
+            self._apply_button_state()
+            self._update_auto_sell_hint()
             self._save_current_state()
             return
-        if not self._check_position_ok():
-            msg = QMessageBox(self); msg.setWindowTitle("仓位不足")
-            msg.setText(f"《{self._sell_name_lbl.text()}》当前仓位为 0，无法卖出。")
-            msg.setIcon(QMessageBox.Icon.Warning); msg.setStandardButtons(QMessageBox.StandardButton.Ok)
-            msg.setStyleSheet("QMessageBox{background-color:white;} QLabel{color:#333;font-size:13px;} QPushButton{background:#f0f0f0;color:#333;border:1px solid #bbb;border-radius:3px;padding:4px 16px;min-width:60px;} QPushButton:hover{background:#e0e0e0;}"); msg.exec(); return
-        if not self._confirm_sell("自动卖"):
+
+        # 启动自动卖：跳过已运行账户
+        already_running = {aid: name for aid, name in target_accounts.items() if aid in active_accounts}
+        not_running = {aid: name for aid, name in target_accounts.items() if aid not in active_accounts}
+
+        if not not_running:
+            names = "、".join(already_running.values())
+            self._warn_white("自动卖", f"账户{names}当前正在执行自动卖，无需重复启动")
             return
+
         st = self._strategies[idx] if 0 <= idx < len(self._strategies) else {}
+        stype = st.get("type", "")
+        if already_running:
+            run_names = "、".join(already_running.values())
+            new_names = "、".join(not_running.values())
+            desc = f"自动卖（将为{new_names}启动，{run_names}已在运行将跳过）"
+        else:
+            desc = "自动卖"
+        if not self._confirm_sell(desc):
+            return
+
         sent = False
         accounts = {}
-        for row in self._past_hold:
-            if row.get("code") != code: continue
-            if row.get("curvol", 0) <= 0: continue
-            if self._selected_sell_user and self._base_name(row.get("usr", "")) != self._selected_sell_user:
+        for aid, account in not_running.items():
+            row = None
+            for r in self._past_hold:
+                if r.get("code") == code and r.get("acc_id") == aid:
+                    row = r
+                    break
+            if not row:
                 continue
-            aid = row.get("acc_id")
-            if aid is not None:
-                account = self._base_name(row.get("usr", ""))
-                total_sell_vol = self._calc_total_sell_vol(row)
-                price_fen = int(self._sell_sb_price.value() * 100)
-                follow = self._follow_combo.currentIndex() + 1
-                _send_ctrl({"account_id": aid, "code": code,
-                    "strategy": 2, "type": sell_type, "auto": 0, "open": 1,
-                    "follow": follow,
-                    "price": price_fen,
-                    "vol": total_sell_vol,
-                    **self._build_params(st.get("type",""))})
-                _set_status(
-                    code=code,
-                    status=1, acc_id=aid,
-                    account=account, strategy="Manual_Sell",
-                    sell_type=sell_type, action_type="auto_sell",
-                    source="sell_panel", stype=st.get("type","")
-                )
-                accounts[aid] = account
-                sent = True
+            total_sell_vol = self._calc_total_sell_vol(row)
+            price_fen = int(self._sell_sb_price.value() * 100)
+            follow = self._follow_combo.currentIndex() + 1
+            _send_ctrl({"account_id": aid, "code": code,
+                "strategy": 2, "type": sell_type, "auto": 0, "open": 1,
+                "follow": follow,
+                "price": price_fen,
+                "vol": total_sell_vol,
+                **self._build_params(stype)})
+            _set_status(
+                code=code,
+                status=1, acc_id=aid,
+                account=account, strategy="Manual_Sell",
+                sell_type=sell_type, action_type="auto_sell",
+                source="sell_panel", stype=stype
+            )
+            accounts[aid] = account
+            sent = True
         if sent:
             self._auto_sell_active = True
-            self._auto_sell_accounts = accounts
-            self._last_auto_stype = st.get("type", "")
-            self._btn_auto.setText("停止")
-            self._btn_auto.setProperty("closing", "true")
-            self._btn_auto.style().unpolish(self._btn_auto)
-            self._btn_auto.style().polish(self._btn_auto)
+            self._auto_sell_accounts.update(accounts)
+            self._last_auto_stype = stype
+            self._apply_button_state()
+            self._update_auto_sell_hint()
             self._save_current_state()
 
     def _on_manual_sell(self):
@@ -402,6 +501,7 @@ class SellPanel(QWidget):
         self._sell_sb_fix.setRange(0, 99999)
         self._sell_sb_fix.setToolTip(f"涨停: {uplimit:.2f}  |  跌停: {downlimit:.2f}")
         self._sell_sb_fix.setValue(uplimit)
+        self._update_auto_sell_hint()
 
     def _reset_sell_buttons(self):
         self._auto_sell_active = False
@@ -418,6 +518,8 @@ class SellPanel(QWidget):
         self._btn_manual.setProperty("closing", "false")
         self._btn_manual.style().unpolish(self._btn_manual)
         self._btn_manual.style().polish(self._btn_manual)
+        if hasattr(self, "_auto_sell_hint"):
+            self._auto_sell_hint.setVisible(False)
 
     def _save_current_state(self):
         code = self._current_sell_code
@@ -448,26 +550,29 @@ class SellPanel(QWidget):
 
     def _sync_from_redis(self, code):
         try:
-            status_info = _get_status(code, op_type="Manual_Sell")
-            if not status_info:
-                return
-            accounts = status_info.get('accounts', {})
-            if not accounts:
-                return
-            has_active = False
-            for st in accounts.values():
-                if st not in (0, '0', False, None, 'off', 'closed'):
-                    has_active = True
-                    break
-            if not has_active:
-                self._reset_sell_buttons()
-                self._stock_state_cache.pop(code, None)
+            active = self._read_redis_active_accounts(code)
+            # 用 Redis 状态覆盖本地缓存
+            self._auto_sell_accounts = {}
+            for aid in active:
+                name = None
+                for row in self._past_hold:
+                    if row.get("code") == code and row.get("acc_id") == aid:
+                        name = self._base_name(row.get("usr", ""))
+                        break
+                self._auto_sell_accounts[aid] = name or f"账号{aid}"
+            self._auto_sell_active = bool(self._auto_sell_accounts)
+            self._apply_button_state()
+            self._update_auto_sell_hint()
         except Exception as e:
             print(f'[warn] sync sell state from redis failed: {e}')
 
     def _apply_button_state(self):
-        self._btn_auto.setText("停止" if self._auto_sell_active else "自动卖")
-        self._btn_auto.setProperty("closing", "true" if self._auto_sell_active else "false")
+        code = self._current_sell_code
+        target_accounts = self._get_target_accounts(code) if code else {}
+        active_accounts = self._get_active_auto_sell_accounts(code) if code else set()
+        all_active = target_accounts and all(aid in active_accounts for aid in target_accounts)
+        self._btn_auto.setText("停止" if all_active else "自动卖")
+        self._btn_auto.setProperty("closing", "true" if all_active else "false")
         self._btn_auto.style().unpolish(self._btn_auto)
         self._btn_auto.style().polish(self._btn_auto)
 
@@ -510,6 +615,17 @@ class SellPanel(QWidget):
     def _select_sell_user(self, usr):
         self._selected_sell_user = usr
         self._sell_user_btn.setText("全部" if usr is None else usr)
+        self._apply_button_state()
+        self._update_auto_sell_hint()
+
+    @staticmethod
+    def _warn_white(parent, title, text):
+        msg = QMessageBox(parent)
+        msg.setWindowTitle(title); msg.setText(text)
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setStandardButtons(QMessageBox.StandardButton.Ok)
+        msg.setStyleSheet("QMessageBox{background-color:white;} QLabel{color:#333;font-size:13px;} QPushButton{background:#f0f0f0;color:#333;border:1px solid #bbb;border-radius:3px;padding:4px 16px;min-width:60px;} QPushButton:hover{background:#e0e0e0;}")
+        msg.exec()
 
     def _calc_total_sell_vol(self, row):
         """根据限仓比例和可卖数量计算总卖出量；1/1时不取整直接全卖，其他情况向上取整到整百；68开头股票有特殊规则"""

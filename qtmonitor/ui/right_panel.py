@@ -1,18 +1,33 @@
+import json
+import os
+from datetime import datetime
+
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QTableWidget, QTableWidgetItem,
                              QAbstractItemView, QHeaderView, QFrame,
                              QSplitter, QComboBox, QDoubleSpinBox, QSpinBox,
                              QRadioButton, QButtonGroup, QCheckBox, QSizePolicy,
-                             QMenu, QAbstractSpinBox, QMessageBox)
+                             QMenu, QAbstractSpinBox, QMessageBox,
+                             QStackedWidget, QListWidget, QListWidgetItem)
 from PyQt6.QtCore import Qt, QSize, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont
 from widgets.state_badge import StateBadge
 from data.ctrl import send as _send_ctrl, set_status as _set_status
+from data import ctrl as _ctrl_module
 from widgets.sell_panel import SellPanel
+
+
+# 指令类型映射（用于消息列表展示）
+_STRATEGY_NAMES = {1: "买入", 2: "卖出", 3: "撤单"}
+_SELL_TYPE_NAMES = {0: "手动卖", 1: "定时定量", 2: "定时定比例",
+                    3: "低买一量", 4: "委卖跟单", 5: "封单下降比例"}
+_CANCEL_TYPE_NAMES = {1: "撤单策略", 2: "撤单一", 3: "撤全部"}
+_MARKET_NAMES = {1: "沪市", 2: "深市"}
 
 
 class RightPanel(QWidget):
     _ws_refresh = pyqtSignal(dict)
+    _new_ctrl_msg = pyqtSignal(dict)
 
     def __init__(self, trade_hold, past_hold, usr_asset, buy_ordin, sell_ordin, sell_stock, parent=None, ws_client=None):
         super().__init__(parent)
@@ -25,14 +40,21 @@ class RightPanel(QWidget):
         self.sell_stock = sell_stock
         self.ws_client  = ws_client
         self._active_top = "hold_today"
+        self._active_bottom = "sell_record"
         self._today_sort_key = None
         self._today_sort_asc = True
         self._past_sort_key = None
         self._past_sort_asc = True
         self._sell_toggle_states = {}
         self._cancelled_order_ids = set()  # local_id已发撤单，刷新时保留状态
+        self._account_map = {}  # account_id -> 账户名称
+        self._stock_map = {}    # code -> 股票名称
         self._ws_refresh.connect(self._on_ws_refresh)
+        self._new_ctrl_msg.connect(self._on_new_ctrl_message)
         self._build()
+        self._rebuild_name_maps()
+        self._load_ctrl_log()
+        _ctrl_module.add_send_listener(self._on_ctrl_send)
         self._start_db_refresh()
 
     def _build(self):
@@ -216,26 +238,241 @@ class RightPanel(QWidget):
         lay = QHBoxLayout(w); lay.setContentsMargins(2, 1, 2, 1); lay.addWidget(widget)
         return w
 
+    def _switch_bottom(self, key):
+        self._active_bottom = key
+        idx = 0 if key == "sell_record" else 1
+        self._bottom_stack.setCurrentIndex(idx)
+        # 复选框只在卖委托列表页有意义
+        self._cb_sell_record.setVisible(key == "sell_record")
+        for k, btn in self._bottom_btns.items():
+            active = (k == key)
+            btn.setProperty("active", "true" if active else "false")
+            btn.style().unpolish(btn); btn.style().polish(btn)
+
+    def _build_message_list(self):
+        lw = QListWidget()
+        lw.setObjectName("messageList")
+        lw.setSpacing(2)
+        lw.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        lw.setStyleSheet("""
+            QListWidget { background-color: #0f1a25; border: none; outline: none; }
+            QListWidget::item { border: none; background: transparent; padding: 1px 3px; }
+            QListWidget::item:selected { background-color: #1a4a7a; }
+        """)
+        return lw
+
+    def _rebuild_name_maps(self):
+        """从最新持仓/委托数据重建 account_id/code 到名称的映射。"""
+        self._account_map.clear()
+        self._stock_map.clear()
+        for row in self.trade_hold + self.past_hold + self.buy_ordin + self.sell_ordin:
+            aid = row.get("acc_id")
+            if aid is not None:
+                name = self._base_name(row.get("usr", ""))
+                self._account_map[aid] = name
+                self._account_map[str(aid)] = name
+                self._account_map[int(aid)] = name
+            code = row.get("code", "")
+            if code:
+                self._stock_map[code] = row.get("codename", code)
+
+    def _on_ctrl_send(self, payload):
+        """data.ctrl.send() 的监听器，跨线程通过信号转发到主线程。"""
+        self._new_ctrl_msg.emit(payload)
+
+    def _on_new_ctrl_message(self, payload):
+        """在主线程中把一条指令解析并插入消息列表。"""
+        try:
+            ts, account, code, action, status, color = self._parse_payload(payload)
+        except Exception as e:
+            print(f"[right_panel] 解析指令消息失败: {e}")
+            return
+        self._insert_message(ts, account, code, action, status, color)
+
+    def _parse_payload(self, payload):
+        send_time = payload.get("send_time", "")
+        if send_time:
+            try:
+                ts = datetime.strptime(send_time[:19], "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                ts = datetime.now()
+        else:
+            ts = datetime.now()
+
+        aid = payload.get("account_id") if "account_id" in payload else payload.get("acc_id")
+        account = "全部账号"
+        if aid is not None:
+            account = self._account_map.get(aid)
+            if not account:
+                account = self._account_map.get(str(aid))
+            if not account:
+                account = self._account_map.get(int(aid) if isinstance(aid, str) and str(aid).isdigit() else str(aid))
+            if not account:
+                account = f"账号{aid}"
+
+        code = payload.get("code", "")
+
+        try:
+            strategy = int(payload.get("strategy", 0))
+        except Exception:
+            strategy = 0
+        try:
+            type_ = int(payload.get("type",
+                         payload.get("sell_type",
+                         payload.get("cancel_type", 0))))
+        except Exception:
+            type_ = 0
+        try:
+            auto = int(payload.get("auto", 0))
+        except Exception:
+            auto = 0
+        try:
+            open_ = int(payload.get("open", 0))
+        except Exception:
+            open_ = 0
+        try:
+            market = int(payload.get("market", 0))
+        except Exception:
+            market = 0
+        order_id = payload.get("order_id", "")
+
+        if strategy == 1:
+            if type_ == 10:
+                mkt = _MARKET_NAMES.get(market, "")
+                verb = "开启" if open_ else "关闭"
+                action = f'点击“{verb}自动买入({mkt})”'
+                status = verb
+                color = "#4caf50" if open_ else "#ff9800"
+            else:
+                action = "买入指令"
+                status = "执行" if open_ else "关闭"
+                color = "#4caf50" if open_ else "#ff9800"
+        elif strategy == 2:
+            stype = _SELL_TYPE_NAMES.get(type_, f"类型{type_}")
+            if auto:
+                verb = "开启" if open_ else "关闭"
+                action = f'点击“{verb}自动卖({stype})”'
+                status = verb
+                color = "#4caf50" if open_ else "#ff9800"
+            else:
+                if open_:
+                    action = "执行手动卖" if type_ == 0 else f"执行自动卖({stype})"
+                    status = "执行"
+                    color = "#4caf50"
+                else:
+                    action = f"取消自动卖({stype})"
+                    status = "取消"
+                    color = "#ff9800"
+        elif strategy == 3:
+            ctype = _CANCEL_TYPE_NAMES.get(type_, f"类型{type_}")
+            if type_ == 1:
+                verb = "开启" if open_ else "关闭"
+                action = f'点击“{verb}{ctype}”'
+                status = verb
+                color = "#4caf50" if open_ else "#ff9800"
+            else:
+                extra = f"（报单编号 {order_id}）" if order_id else ""
+                action = f"执行{ctype}{extra}"
+                status = "执行撤单"
+                color = "#f44336"
+        else:
+            action = "未知指令"
+            status = "-"
+            color = "#e0e8f0"
+
+        return ts, account, code, action, status, color
+
+    def _insert_message(self, ts, account, code, action, status, color):
+        text = f"{account} {code} {action}"
+        ts_str = ts.strftime("%Y%m%d %H:%M:%S")
+
+        lbl = QLabel()
+        lbl.setWordWrap(True)
+        lbl.setTextFormat(Qt.TextFormat.RichText)
+        lbl.setText(
+            f'<table width="100%" cellspacing="0" cellpadding="0">'
+            f'<tr>'
+            f'<td style="color:{color};font-size:12px;">{text}</td>'
+            f'<td align="right" style="color:#8aa0b8;font-size:11px;white-space:nowrap;">{ts_str}</td>'
+            f'</tr></table>'
+        )
+        lbl.setStyleSheet("background-color:#152233;border-radius:3px;padding:2px 6px;")
+        lbl.setFixedHeight(20)
+
+        item = QListWidgetItem()
+        item.setSizeHint(QSize(0, 22))
+        self.page_message_list.insertItem(0, item)
+        self.page_message_list.setItemWidget(item, lbl)
+
+        while self.page_message_list.count() > 500:
+            self.page_message_list.takeItem(self.page_message_list.count() - 1)
+
+    def _load_ctrl_log(self, limit=300):
+        """启动时从历史 ctrl.log 回填消息列表。"""
+        try:
+            from data.ctrl import _LOG_PATH as CTRL_LOG_PATH
+            if not os.path.exists(CTRL_LOG_PATH):
+                return
+            with open(CTRL_LOG_PATH, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            lines = lines[-limit:]
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                idx = line.rfind(" | ")
+                if idx == -1:
+                    continue
+                ts_part = line[:idx]
+                json_part = line[idx + 3:]
+                if not json_part.startswith("{"):
+                    continue
+                try:
+                    payload = json.loads(json_part)
+                except Exception:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                # 提取日志前缀中的时间戳
+                send_time = ts_part.split(" | ")[0]
+                payload["send_time"] = send_time
+                self._on_new_ctrl_message(payload)
+        except Exception as e:
+            print(f"[right_panel] 加载 ctrl.log 失败: {e}")
+
     def _build_bottom(self):
         w = QWidget()
         lay = QVBoxLayout(w); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
-        sell_tab_bar = QWidget(); sell_tab_bar.setObjectName("titleBar")
-        stlay = QHBoxLayout(sell_tab_bar); stlay.setContentsMargins(0, 0, 0, 0); stlay.setSpacing(0)
-        btn_sell = QPushButton("卖出"); btn_sell.setObjectName("tabBtn")
-        btn_sell.setProperty("active", "true"); btn_sell.setFixedHeight(34)
-        stlay.addWidget(btn_sell); stlay.addStretch()
+
+        # 卖出面板始终显示
         self._sell_panel = SellPanel(self.sell_stock, self.past_hold)
-        sell_list_header = QWidget()
-        sell_list_header.setStyleSheet("background-color:#101c26;padding:3px 8px;")
-        slhlay = QHBoxLayout(sell_list_header); slhlay.setContentsMargins(8, 3, 8, 3)
-        title_lbl = QLabel("卖委托列表"); title_lbl.setObjectName("sectionTitle")
+        lay.addWidget(self._sell_panel)
+
+        # 列表头部 Tab：卖委托列表 / 消息列表 + 过滤复选框
+        list_header = QWidget()
+        list_header.setStyleSheet("background-color:#101c26;padding:3px 8px;")
+        lhlay = QHBoxLayout(list_header); lhlay.setContentsMargins(8, 3, 8, 3); lhlay.setSpacing(0)
+        self._bottom_btns = {}
+        for key, label in (("sell_record", "卖委托列表"), ("message", "消息列表")):
+            btn = QPushButton(label); btn.setObjectName("tabBtn")
+            btn.setProperty("active", "true" if key == self._active_bottom else "false")
+            btn.setFixedHeight(30)
+            btn.clicked.connect(lambda _, k=key: self._switch_bottom(k))
+            self._bottom_btns[key] = btn; lhlay.addWidget(btn)
+        lhlay.addStretch()
         check = QCheckBox(); check.setChecked(True)
         self._cb_sell_record = check
         check.toggled.connect(self._filter_sell_record)
-        slhlay.addWidget(title_lbl); slhlay.addWidget(check); slhlay.addStretch()
+        lhlay.addWidget(check)
+        lay.addWidget(list_header)
+
+        # 卖委托列表与消息列表共用同一区域
+        self._bottom_stack = QStackedWidget()
         self.page_sell_record = self._build_order_table(self.sell_ordin, show_traded=True)
-        lay.addWidget(sell_tab_bar); lay.addWidget(self._sell_panel)
-        lay.addWidget(sell_list_header); lay.addWidget(self.page_sell_record, 1)
+        self.page_message_list = self._build_message_list()
+        self._bottom_stack.addWidget(self.page_sell_record)
+        self._bottom_stack.addWidget(self.page_message_list)
+        lay.addWidget(self._bottom_stack, 1)
         return w
 
     def _filter_past_hold(self, checked):
@@ -386,6 +623,7 @@ class RightPanel(QWidget):
         self.trade_hold = trade; self.past_hold = past
         self._sell_panel.set_past_hold(past)
         self.usr_asset = asset
+        self._rebuild_name_maps()
         self._refill_order_table(self.page_buy_record,  buy,  show_traded=False)
         self._refill_order_table(self.page_sell_record, sell, show_traded=True)
         if self._today_sort_key:
@@ -564,7 +802,15 @@ class RightPanel(QWidget):
         self._today_sort_asc = True
         self._past_sort_key = None
         self._past_sort_asc = True
+        self._account_map.clear()
+        self._stock_map.clear()
+        if hasattr(self, "page_message_list"):
+            self.page_message_list.clear()
         self._sell_panel.daily_reset()
+
+    def closeEvent(self, event):
+        _ctrl_module.remove_send_listener(self._on_ctrl_send)
+        event.accept()
 
     def _bind_order_cancel(self, btn, row_data):
         acc_id   = row_data.get("acc_id")

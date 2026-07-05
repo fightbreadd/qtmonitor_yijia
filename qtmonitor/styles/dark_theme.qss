@@ -114,6 +114,7 @@ QRadioButton::indicator:checked { background-color: #2196f3; border-color: #2196
 #btnAutoSell:hover { background-color: #1976d2; }
 #btnAutoSell[closing="true"] { background-color: #c0392b; color: white; }
 #btnAutoSell[closing="true"]:hover { background-color: #e53935; }
+#autoSellHint { color: #ff9800; font-size: 12px; background-color: #3e2723; border: 1px solid #ff6d00; border-radius: 3px; padding: 4px 8px; }
 #btnManualSell { background-color: transparent; color: #2196f3; border: 1px solid #2196f3; border-radius: 4px; padding: 6px 20px; font-size: 13px; min-width: 80px; }
 #btnManualSell:hover { background-color: #1a3a6a; }
 #btnManualSell[closing="true"] { color: #ff5252; }

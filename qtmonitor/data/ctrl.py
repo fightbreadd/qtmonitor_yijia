@@ -8,6 +8,24 @@ from utils.resource_path import app_dir
 
 _r_ctrl = None
 
+# send() 调用监听器，供 UI 实时展示指令流水
+_send_listeners = []
+
+
+def add_send_listener(fn):
+    """注册一个回调，任何 send() 调用都会触发 fn(payload)。"""
+    if fn not in _send_listeners:
+        _send_listeners.append(fn)
+
+
+def remove_send_listener(fn):
+    """注销 send() 监听器。"""
+    try:
+        _send_listeners.remove(fn)
+    except ValueError:
+        pass
+
+
 # ── 日志配置 ────────────────────────────────────────────────────
 _LOG_DIR  = os.path.join(app_dir(), 'logs')
 _LOG_PATH = os.path.join(_LOG_DIR, 'ctrl.log')
@@ -191,6 +209,14 @@ def send(payload: dict, key: str = 'ctrl:trade:switch'):  # 发指令到 Redis �
         line = f'{ts} | ip={_LOCAL_IP} | {json.dumps(payload, ensure_ascii=False)}'
         _logger.info(line)
         print(f'[ctrl] {line}')
+
+        # 通知 UI 监听器（传入副本，避免监听器侧修改影响原始指令）
+        _payload_copy = dict(payload)
+        for _fn in _send_listeners:
+            try:
+                _fn(_payload_copy)
+            except Exception as _e:
+                print(f'[ctrl] listener error: {_e}')
     except Exception as e:
         err_line = f'{ts} | ip={_LOCAL_IP} | ERROR={e} | {json.dumps(payload, ensure_ascii=False)}'
         _logger.error(err_line)
