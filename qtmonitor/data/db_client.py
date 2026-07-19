@@ -34,6 +34,7 @@ def _make_redis(db: int) -> redis.Redis:
         ssl_certfile=os.path.join(_SSL, 'redis.crt'),
         ssl_keyfile=os.path.join(_SSL, 'redis.key'),
         ssl_check_hostname=False,
+        
         decode_responses=True,
         socket_timeout=5,
         socket_connect_timeout=5,

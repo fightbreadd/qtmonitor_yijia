@@ -3,6 +3,8 @@ import datetime
 from collections import defaultdict
 from .db_client import make_redis, make_mongo, make_redis_ctrl
 
+
+
 _ORDER_STATE = {0: "未知", 1: "已报", 2: "部分成交", 3: "全部成交", 4: "部成部撤", 5: "已撤单", 6: "拒绝"}
 _MARKET_CN   = {1: "沪市", 2: "深市"}
 _TEST_CODES       = {"000001", "600000"}
@@ -11,6 +13,7 @@ _ALLOWED_ASSET_IDS = {3, 22, 23, 24, 30, 96}
 # ── 模块级 Stream 缓存 ────────────────────────────────────────────
 _STREAM_CACHE = {
     'SZticksnap':   {},   # code -> vol_list (50 ints)
+
     'SHticksnap':   {},
     'SZtickstream': {},   # code -> QxList
 }
@@ -50,7 +53,6 @@ def get_stream_cache(stream_key: str, code: str):
         return None
     return _STREAM_CACHE[stream_key].get(code)
 
-
 def prime_stream_cache(r, count: int = 3000):
     """启动/初始连接前，从 Redis Stream 历史消息中回填 _STREAM_CACHE。
 
@@ -76,6 +78,7 @@ def prime_stream_cache(r, count: int = 3000):
             print(f'[prime_stream_cache] {stream_key}: 回填 {len(seen)} 个 code')
         except Exception as e:
             print(f'[warn] prime_stream_cache {stream_key}: {e}')
+
 
 
 def _usr(name, market):
