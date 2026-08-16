@@ -1,7 +1,7 @@
 import json
 import datetime
 from collections import defaultdict
-from .db_client import make_redis, make_mongo, make_redis_ctrl
+from .db_client import make_redis, make_mongo, make_redis_ctrl, make_redis_quote
 
 
 
@@ -85,21 +85,79 @@ def _usr(name, market):
     return f"{name}({_MARKET_CN.get(market, '')})"
 
 
-def _last_pr(r, code, market=None):
+def _last_pr(r, code, market=None):  # r 保留兼容旧签名；最新价改从新行情库 tick:{market}:{code} 读取
+    global _QUOTE_R
     try:
         if market is None:
             market = 1 if code.startswith('6') else 2
-        raw = r.get(f"tick$:{market}$:{code}")
+        raw = _quote_redis().get(f"tick:{market}:{code}")
         return json.loads(raw).get('last_pr', 0.0) if raw else 0.0
     except Exception:
+        _QUOTE_R = None  # 连接异常时重置，下次调用重建
         return 0.0
 
 
-def _ensure_static(ust, fi):  # stocklist/accountinfo/CustomList 盘中不变，当日首次调用才查库
+# ── 新行情库连接（10.0.0.5:6370 db=1，懒加载单例）───────────────
+_QUOTE_R = None
+
+
+def _quote_redis():
+    global _QUOTE_R
+    if _QUOTE_R is None:
+        _QUOTE_R = make_redis_quote()
+    return _QUOTE_R
+
+
+def _scan_mget(q, pattern):  # scan + 分批 mget，返回 {key: value}
+    result = {}
+    cur = 0
+    while True:
+        cur, keys = q.scan(cur, match=pattern, count=1000)
+        if keys:
+            for k, v in zip(keys, q.mget(keys)):
+                if v is not None:
+                    result[k] = v
+        if cur == 0:
+            break
+    return result
+
+
+def _load_stocks_quote():  # 从新行情库组装股票静态表：stock_static(code/name/market/uplimit/downlimit) + code_type
+    q = _quote_redis()
+    stocks = {}
+    for raw in _scan_mget(q, 'stock_static:*').values():
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        code = d.get('code')
+        if not code:
+            continue
+        stocks[code] = {
+            'code':        code,
+            'name':        d.get('name', code),
+            'market':      d.get('market', 2),
+            'uplimit_pr':  d.get('uplimit', 0.0),
+            'downlimit_pr': d.get('downlimit', 0.0),
+            'code_type':   0,
+        }
+    for k, v in _scan_mget(q, 'code_type:*').items():
+        _, mkt, code = k.split(':', 2)
+        info = stocks.setdefault(code, {
+            'code': code, 'name': code, 'market': int(mkt),
+            'uplimit_pr': 0.0, 'downlimit_pr': 0.0, 'code_type': 0,
+        })
+        try:
+            info['code_type'] = int(v)
+        except (TypeError, ValueError):
+            pass
+    return stocks
+
+
+def _ensure_static(ust, fi):  # 股票静态表改自新行情 Redis（日级缓存）；accountinfo/CustomList 仍走 Mongo
     if _STATIC['date'] == datetime.date.today():
         return
-    _STATIC['stocks'] = {d['code']: d for d in ust['stocklist'].find(
-        {}, {'code': 1, 'name': 1, 'uplimit_pr': 1, 'downlimit_pr': 1, 'market': 1, 'code_type': 1, '_id': 0})}
+    _STATIC['stocks'] = _load_stocks_quote()
     _STATIC['accounts'] = {d['account_id']: d['account_name']
                            for d in ust['accountinfo'].find(
                                {}, {'account_id': 1, 'account_name': 1, '_id': 0})}
@@ -108,6 +166,11 @@ def _ensure_static(ust, fi):  # stocklist/accountinfo/CustomList 盘中不变，
                                    {}, {'acc_id': 1, 'name': 1, '_id': 0})
                                if 'acc_id' in d}
     _STATIC['date'] = datetime.date.today()
+
+
+def get_stocks(ust, fi):  # 供 data_hub / left_panel 复用日级缓存的股票静态表
+    _ensure_static(ust, fi)
+    return _STATIC['stocks']
 
 
 def _build_order_row(d, stocks, acct_name_fn):  # load_all 和 refresh_orders 共用，把 userorder 文档转成 UI dict

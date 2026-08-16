@@ -344,9 +344,8 @@ class LeftPanel(QWidget):
                 mc = get_mongo()
                 mongo_ust = mc["UST_Cloud"]
                 mongo_fi  = mc["Front_Info"]
-                self._stocks = {d["code"]: d for d in mongo_ust["stocklist"].find(
-                    {}, {"code": 1, "name": 1, "uplimit_pr": 1, "market": 1,
-                         "code_type": 1, "_id": 0})}
+                from data.live_data import get_stocks
+                self._stocks = get_stocks(mongo_ust, mongo_fi)
 
                 self._cancel_worker = _CancelWorker(mongo_ust, mongo_fi, self._stocks)
                 self._cancel_worker.refreshed.connect(self._apply_cancel_refresh)

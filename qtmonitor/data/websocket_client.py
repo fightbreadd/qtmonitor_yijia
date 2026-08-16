@@ -90,9 +90,10 @@ class WSClient:
             on_message=on_message,
             on_error=on_error,
             on_close=on_close,
-            sslopt=sslopt,
         )
-        self.thread = threading.Thread(target=self.ws.run_forever)
+        # sslopt 是 run_forever 的参数，不是 WebSocketApp 构造参数
+        kwargs = {"sslopt": sslopt} if sslopt else {}
+        self.thread = threading.Thread(target=self.ws.run_forever, kwargs=kwargs)
         self.thread.daemon = True
         self.thread.start()
 

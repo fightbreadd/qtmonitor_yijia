@@ -156,8 +156,8 @@ class DataHub:
                 ust = self.mc["UST_Cloud"]
                 fi = self.mc["Front_Info"]
 
-                stocks = {d["code"]: d for d in ust["stocklist"].find(
-                    {}, {"code": 1, "name": 1, "uplimit_pr": 1, "market": 1, "code_type": 1, "_id": 0})}
+                from data.live_data import get_stocks
+                stocks = get_stocks(ust, fi)
 
                 accounts = {d["account_id"]: d["account_name"]
                             for d in ust["accountinfo"].find(
