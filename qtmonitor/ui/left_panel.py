@@ -23,7 +23,7 @@ if not _lpanel_logger.handlers:
     _lpanel_logger.setLevel(logging.INFO)
 
 
-class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡片的挂单用户和剩手数据
+class _CancelWorker(QThread):  # 每 2s 加载委托（Redis ord2:* 优先 + Mongo userorder 兜底），更新左侧卡片的挂单用户和剩手数据
     refreshed = pyqtSignal(dict, dict)
 
     def __init__(self, mongo_ust, mongo_fi, stocks, parent=None):
@@ -63,12 +63,13 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
                 def _acct_name(aid):
                     return accounts.get(aid) or custom_users.get(aid) or f"账号{aid}"
 
-                asset_map = {d["account_id"]: d for d in ust["userasset"].find()}
+                from data.live_data import load_orders, load_assets
+                asset_map = {d["account_id"]: d for d in load_assets(ust)}
 
                 from collections import defaultdict
                 orders_by_code = defaultdict(list)
-                # 在 Python 中过滤 cancelable，兼容 bool/int/str 多种存储类型
-                for o in ust["userorder"].find({"side": 1}):
+                # 委托改走 Redis ord2:* 优先 + Mongo 兜底（load_orders），在 Python 中过滤 cancelable，兼容 bool/int/str 多种存储类型
+                for o in load_orders(ust, side=1):
                     code = o.get("code", "")
                     if not code or code in _TEST_CODES:
                         continue
@@ -110,10 +111,11 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
                             if hand not in usr_vols_detail[name]:
                                 usr_vols_detail[name].append(hand)
                     prefix = "SH" if market == 1 else "SZ"
-                    # 如果本地 stream 缓存里已有该 code 的 snap，一并带给卡片
-                    from data.live_data import get_stream_cache
+                    # 五十档优先取本地缓存，缓存没有再查新行情库 List50:{market}:{code}
+                    from data.live_data import get_stream_cache, get_list50
                     cached_vol50 = (get_stream_cache("SZticksnap", code)
-                                    or get_stream_cache("SHticksnap", code))
+                                    or get_stream_cache("SHticksnap", code)
+                                    or get_list50(code))
 
                     # 新增：检查可撤订单中是否存在委托价格等于涨停价的订单
                     order_prices = {o.get("price", 0.0) for o in code_orders if o.get("price", 0.0) > 0}
@@ -150,89 +152,47 @@ class _CancelWorker(QThread):  # 每 2s 查 MongoDB userorder，更新左侧卡�
             self.msleep(2000)
 
 
-class _StreamWorker(QThread):  # 每 100ms xread Redis tick stream，驱动五十档量能矩阵实时刷新
+class _StreamWorker(QThread):  # 每 500ms 轮询新行情库 List50/QxList，驱动五十档量能矩阵实时刷新
     snap_update   = pyqtSignal(str, list)
     stream_update = pyqtSignal(str, list)
     new_code      = pyqtSignal(str, list, list)
 
-    def __init__(self, redis_client, stream_ids: dict, stocks: dict,
-                 seen_codes: set, parent=None):
+    def __init__(self, stocks: dict, seen_codes: set, parent=None):
         super().__init__(parent)
-        self._r          = redis_client
-        self._stream_ids = dict(stream_ids)
         self._stocks     = stocks
-        # 与 LeftPanel 共享 seen_codes，冷启动已记录的不再重复 new_code
+        # 与 LeftPanel 共享 seen_codes，已记录的不再重复 new_code
         self._seen_codes = seen_codes
 
     def run(self):
-        snap_keys   = ("SZticksnap", "SHticksnap")
-        stream_keys = ("SZtickstream",)
-
+        from data.live_data import poll_quote_vols, update_stream_cache
+        last_ids = {}
         while not self.isInterruptionRequested():
-            # 健康检查与自动重连
             try:
-                self._r.ping()
-            except Exception:
-                try:
-                    from data.connection_pool import get_redis
-                    self._r = get_redis()
-                except Exception as e:
-                    print(f"[warn] StreamWorker reconnect failed: {e}")
-                    self.msleep(5000)
+                updates = poll_quote_vols(last_ids)
+            except Exception as e:
+                print(f"[warn] StreamWorker poll failed: {e}")
+                self.msleep(2000)
+                continue
+            for kind, code, vols in updates:
+                if not code or code in _TEST_CODES:
                     continue
-            for stream_key in snap_keys:
-                try:
-                    entries = self._r.xread(
-                        {stream_key: self._stream_ids[stream_key]}, count=200)
-                    if not entries:
-                        continue
-                    for _stream, msgs in entries:
-                        for entry_id, fields in msgs:
-                            self._stream_ids[stream_key] = entry_id
-                            msg  = json.loads(fields.get("message", "{}"))
-                            code = msg.get("code", "")
-                            if not code or code in _TEST_CODES:
-                                continue
-                            vols = msg.get("vol_list", [])
-                            from data.live_data import update_stream_cache
-                            update_stream_cache(stream_key, code, vols)
-                            self.snap_update.emit(code, vols)
-                            if code not in self._seen_codes:
-                                self._seen_codes.add(code)
-                                info   = self._stocks.get(code, {})
-                                market = info.get("market", 2)
-                                prefix = "SH" if market == 1 else "SZ"
-                                self.new_code.emit(f"{prefix}{code}", vols, [])
-                except Exception:
-                    pass
-
-            for stream_key in stream_keys:
-                try:
-                    entries = self._r.xread(
-                        {stream_key: self._stream_ids[stream_key]}, count=200)
-                    if not entries:
-                        continue
-                    for _stream, msgs in entries:
-                        for entry_id, fields in msgs:
-                            self._stream_ids[stream_key] = entry_id
-                            msg  = json.loads(fields.get("message", "{}"))
-                            code = msg.get("code", "")
-                            if not code or code in _TEST_CODES:
-                                continue
-                            qx_list = msg.get("vol_list", [])
-                            from data.live_data import update_stream_cache
-                            update_stream_cache(stream_key, code, qx_list)
-                            self.stream_update.emit(code, qx_list)
-                            if code not in self._seen_codes:
-                                self._seen_codes.add(code)
-                                info   = self._stocks.get(code, {})
-                                market = info.get("market", 2)
-                                prefix = "SH" if market == 1 else "SZ"
-                                self.new_code.emit(f"{prefix}{code}", [], qx_list)
-                except Exception:
-                    pass
-
-            self.msleep(100)
+                if kind == 'snap':
+                    cache_key = 'SHticksnap' if code.startswith('6') else 'SZticksnap'
+                    update_stream_cache(cache_key, code, vols)
+                    self.snap_update.emit(code, vols)
+                else:
+                    update_stream_cache('SZtickstream', code, vols)
+                    self.stream_update.emit(code, vols)
+                if code not in self._seen_codes:
+                    self._seen_codes.add(code)
+                    info   = self._stocks.get(code, {})
+                    market = info.get("market", 2)
+                    prefix = "SH" if market == 1 else "SZ"
+                    if kind == 'snap':
+                        self.new_code.emit(f"{prefix}{code}", vols, [])
+                    else:
+                        self.new_code.emit(f"{prefix}{code}", [], vols)
+            self.msleep(500)
 
 
 class LeftPanel(QWidget):
@@ -246,11 +206,6 @@ class LeftPanel(QWidget):
         self.ws_client      = ws_client
         self._active_tab    = "cancel"
         self._card_map      = {}
-        self._stream_ids    = {
-            "SZticksnap":   "0-0",
-            "SHticksnap":   "0-0",
-            "SZtickstream": "0-0",
-        }
         self._stocks      = {}
         self._cancel_vlay = None
         self._snap_ts:   dict = {}   # code -> last snap epoch (float)
@@ -315,15 +270,11 @@ class LeftPanel(QWidget):
             self.ws_client.on("tick", self._ws_tick.emit)
             self.ws_client.on("orders", self._ws_orders.emit)
 
-            # 新增：启动时从 Redis 回填 stream 缓存
-            # 否则 orders 消息先到时，_has_redis_tick_data 会因为缓存空而过滤掉卡片
+            # 启动时从新行情库回填 List50/QxList 缓存（用于卡片五十档初始展示）
             try:
-                from data.connection_pool import get_redis
                 from data.live_data import prime_stream_cache
-                r = get_redis()
-                r.ping()
-                prime_stream_cache(r, count=_COLD_COUNT)
-                print("[OK] LeftPanel WebSocket 模式已回填 stream 缓存")
+                prime_stream_cache()
+                print("[OK] LeftPanel WebSocket 模式已回填 List50/QxList 缓存")
             except Exception as e:
                 print(f"[warn] LeftPanel WebSocket 模式回填缓存失败: {e}")
 
@@ -335,33 +286,22 @@ class LeftPanel(QWidget):
 
         # 本地直连模式（fallback）
         try:
-            from data.connection_pool import get_redis
-            r = get_redis()
-            r.ping()
+            from data.connection_pool import get_mongo
+            mc = get_mongo()
+            mongo_ust = mc["UST_Cloud"]
+            mongo_fi  = mc["Front_Info"]
+            from data.live_data import get_stocks
+            self._stocks = get_stocks(mongo_ust, mongo_fi)
 
-            try:
-                from data.connection_pool import get_mongo
-                mc = get_mongo()
-                mongo_ust = mc["UST_Cloud"]
-                mongo_fi  = mc["Front_Info"]
-                from data.live_data import get_stocks
-                self._stocks = get_stocks(mongo_ust, mongo_fi)
+            self._cancel_worker = _CancelWorker(mongo_ust, mongo_fi, self._stocks)
+            self._cancel_worker.refreshed.connect(self._apply_cancel_refresh)
+            self._cancel_worker.start()
+        except Exception as me:
+            print(f"[warn] left_panel MongoDB 连接失败: {me}")
 
-                self._cancel_worker = _CancelWorker(mongo_ust, mongo_fi, self._stocks)
-                self._cancel_worker.refreshed.connect(self._apply_cancel_refresh)
-                self._cancel_worker.start()
-            except Exception as me:
-                print(f"[warn] left_panel MongoDB 连接失败: {me}")
-
-            # 设置 StreamWorker 起点为当前最新
-            for key in list(self._stream_ids):
-                entries = r.xrevrange(key, count=1)
-                if entries:
-                    self._stream_ids[key] = entries[0][0]
-
-            # 启动实时 StreamWorker
-            self._stream_worker = _StreamWorker(
-                r, self._stream_ids, self._stocks, self._seen_codes)
+        try:
+            # 启动实时 StreamWorker（轮询新行情库 List50/QxList）
+            self._stream_worker = _StreamWorker(self._stocks, self._seen_codes)
             self._stream_worker.snap_update.connect(self._on_snap_update)
             self._stream_worker.stream_update.connect(self._on_stream_update)
             self._stream_worker.new_code.connect(self._on_new_code)
@@ -372,20 +312,17 @@ class LeftPanel(QWidget):
             self._expire_timer.timeout.connect(self._expire_no_user_cards)
             self._expire_timer.start(2000)
 
-            print("[OK] LeftPanel 后台线程已启动（Redis 流 + 撤单刷新）")
+            print("[OK] LeftPanel 后台线程已启动（新行情库轮询 + 撤单刷新）")
         except Exception as e:
-            print(f"[warn] left_panel Redis 连接失败: {e}")
+            print(f"[warn] left_panel 行情轮询启动失败: {e}")
 
     # ── slots ──────────────────────────────────────────────────────────────
 
     def _has_redis_tick_data(self, code: str) -> bool:
-        """检查 Redis 缓存中是否存在该票的五十档或全息数据。"""
-        from data.live_data import get_stream_cache
-        return bool(
-            get_stream_cache("SZticksnap", code)
-            or get_stream_cache("SHticksnap", code)
-            or get_stream_cache("SZtickstream", code)
-        )
+        """检查新行情库中是否存在该票的 tick 数据（tick:{market}:{code}）。"""
+        from data.live_data import has_tick_data
+        market = self._stocks.get(code, {}).get("market")
+        return has_tick_data(code, market)
 
     def _apply_cancel_refresh(self, orders_data: dict, _unused: dict):  # orders_data 只含 cancelable=True 的订单；不在其中则启动10秒倒计时后隐藏
         from data.ctrl import get_status, set_status
@@ -396,7 +333,7 @@ class LeftPanel(QWidget):
             self._no_user_since.pop(code, None)
             self._expired_codes.discard(code)
 
-            # 新增过滤：必须同时满足 redis 有五十档/全息数据，且存在委托价等于涨停价的订单才显示卡片
+            # 过滤：必须同时满足新行情库有该票的 tick 数据，且存在委托价等于涨停价的订单才显示卡片
             if not new_data.get("has_limit_order") or not self._has_redis_tick_data(code):
                 if code in self._card_map:
                     self._card_map[code].hide()
@@ -411,7 +348,7 @@ class LeftPanel(QWidget):
                 if st and st.get('status') == 1:
                     set_status(
                         code=code,
-                        status=0, strategy="Cancel_Order", cancel_type=1,
+                        status=0, strategy="Cancel_Order", cancel_type=3,
                         action_type='auto_reset',
                         source='cancel_panel'
                     )
@@ -463,7 +400,7 @@ class LeftPanel(QWidget):
         if st and st.get('status') == 1:
             set_status(
                 code=bare,
-                status=0, strategy="Cancel_Order", cancel_type=1,
+                status=0, strategy="Cancel_Order", cancel_type=3,
                 action_type='auto_reset',
                 source='cancel_panel'
             )

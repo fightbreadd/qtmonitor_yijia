@@ -55,8 +55,8 @@ class DataHub:
     async def send_init(self, websocket):
         from data.live_data import load_all, prime_stream_cache
         try:
-            # 先回填 stream 缓存，保证 load_all 能拿到五十档初始数据
-            prime_stream_cache(self.r, count=3000)
+            # 先回填 List50/QxList 缓存，保证 load_all 能拿到五十档初始数据
+            prime_stream_cache()
             data = load_all()
             await websocket.send(json.dumps({
                 "type": "init",
@@ -77,71 +77,32 @@ class DataHub:
         threading.Thread(target=self._cancel_worker, daemon=True).start()
         threading.Thread(target=self._refresh_worker, daemon=True).start()
 
-    # ── StreamWorker：读取 Redis Stream，广播 tick ──────────────────────────
+    # ── StreamWorker：轮询新行情库 List50/QxList，广播 tick ─────────────────
     def _stream_worker(self):
-        stream_ids = {"SZticksnap": "0-0", "SHticksnap": "0-0", "SZtickstream": "0-0"}
-        for key in list(stream_ids):
-            try:
-                entries = self.r.xrevrange(key, count=1)
-                if entries:
-                    stream_ids[key] = entries[0][0]
-            except Exception:
-                pass
-
+        from data.live_data import poll_quote_vols, update_stream_cache
+        last_ids = {}
         while True:
             try:
-                self.r.ping()
-            except Exception:
-                self.r = make_redis()
+                updates = poll_quote_vols(last_ids)
+            except Exception as e:
+                print(f"[stream_worker] poll error: {e}")
+                time.sleep(2)
                 continue
-
-            for stream_key in ("SZticksnap", "SHticksnap"):
-                try:
-                    entries = self.r.xread({stream_key: stream_ids[stream_key]}, count=200, block=100)
-                    if not entries:
-                        continue
-                    for _stream, msgs in entries:
-                        for entry_id, fields in msgs:
-                            stream_ids[stream_key] = entry_id
-                            msg = json.loads(fields.get("message", "{}"))
-                            code = msg.get("code", "")
-                            if not code or code in _TEST_CODES:
-                                continue
-                            vols = msg.get("vol_list", [])
-                            from data.live_data import update_stream_cache
-                            update_stream_cache(stream_key, code, vols)
-                            self.broadcast({
-                                "type": "tick",
-                                "code": code,
-                                "vols": vols,
-                                "stream_type": "snap"
-                            })
-                except Exception:
-                    pass
-
-            for stream_key in ("SZtickstream",):
-                try:
-                    entries = self.r.xread({stream_key: stream_ids[stream_key]}, count=200, block=100)
-                    if not entries:
-                        continue
-                    for _stream, msgs in entries:
-                        for entry_id, fields in msgs:
-                            stream_ids[stream_key] = entry_id
-                            msg = json.loads(fields.get("message", "{}"))
-                            code = msg.get("code", "")
-                            if not code or code in _TEST_CODES:
-                                continue
-                            qx_list = msg.get("vol_list", [])
-                            from data.live_data import update_stream_cache
-                            update_stream_cache(stream_key, code, qx_list)
-                            self.broadcast({
-                                "type": "tick",
-                                "code": code,
-                                "vols": qx_list,
-                                "stream_type": "stream"
-                            })
-                except Exception:
-                    pass
+            for kind, code, vols in updates:
+                if not code or code in _TEST_CODES:
+                    continue
+                if kind == 'snap':
+                    cache_key = 'SHticksnap' if code.startswith('6') else 'SZticksnap'
+                else:
+                    cache_key = 'SZtickstream'
+                update_stream_cache(cache_key, code, vols)
+                self.broadcast({
+                    "type": "tick",
+                    "code": code,
+                    "vols": vols,
+                    "stream_type": kind,   # 'snap' / 'stream'
+                })
+            time.sleep(0.5)
 
     # ── CancelWorker：查询 MongoDB 可撤订单，广播 ──────────────────────────
     def _cancel_worker(self):
@@ -156,7 +117,7 @@ class DataHub:
                 ust = self.mc["UST_Cloud"]
                 fi = self.mc["Front_Info"]
 
-                from data.live_data import get_stocks
+                from data.live_data import get_stocks, load_assets
                 stocks = get_stocks(ust, fi)
 
                 accounts = {d["account_id"]: d["account_name"]
@@ -170,16 +131,19 @@ class DataHub:
                 def _acct_name(aid):
                     return accounts.get(aid) or custom_users.get(aid) or f"账号{aid}"
 
-                asset_map = {d["account_id"]: d for d in ust["userasset"].find()}
+                asset_map = {d["account_id"]: d for d in load_assets(ust)}
 
                 orders_by_code = defaultdict(list)
-                for o in ust["userorder"].find(
-                        {"side": 1, "cancelable": True},
-                        {"code": 1, "account_id": 1, "residual_vol": 1,
-                         "vol": 1, "market": 1, "price": 1, "_id": 0}):
+                # 委托改走 Redis ord2:* 优先 + Mongo 兜底（load_orders），Python 侧过滤 cancelable
+                from data.live_data import load_orders
+                for o in load_orders(ust, side=1):
                     code = o.get("code", "")
-                    if code and code not in _TEST_CODES:
-                        orders_by_code[code].append(o)
+                    if not code or code in _TEST_CODES:
+                        continue
+                    cancelable = o.get("cancelable", False)
+                    if not cancelable or str(cancelable).lower() in ("false", "0", ""):
+                        continue
+                    orders_by_code[code].append(o)
 
                 result = {}
                 for code, code_orders in orders_by_code.items():
@@ -214,10 +178,11 @@ class DataHub:
                                 usr_vols_detail[name].append(hand)
 
                     prefix = "SH" if market == 1 else "SZ"
-                    # 如果 stream 缓存里已有该 code 的 snap，一并带给客户端
-                    from data.live_data import get_stream_cache
+                    # 五十档优先取本地缓存，缓存没有再查新行情库 List50:{market}:{code}
+                    from data.live_data import get_stream_cache, get_list50
                     cached_vol50 = (get_stream_cache("SZticksnap", code)
-                                    or get_stream_cache("SHticksnap", code))
+                                    or get_stream_cache("SHticksnap", code)
+                                    or get_list50(code, market))
 
                     # 新增：检查可撤订单中是否存在委托价格等于涨停价的订单
                     order_prices = {o.get("price", 0.0) for o in code_orders if o.get("price", 0.0) > 0}

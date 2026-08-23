@@ -58,7 +58,8 @@ qtmonitor 通过 Redis 完成三类核心工作：
 
 | Key | 类型 | 说明 |
 |---|---|---|
-| `ctrl:trade:switch` | List | 所有交易指令统一 `lpush` 到该列表，C++ 后端 `brpop` 消费 |
+| `ctrl:trade:switch` | List | 所有交易指令统一 `lpush` 到该列表（`47.107.144.129:6370 db=2`），C++ 后端 `brpop` 消费 |
+| `usercommand` | List | 同一条指令同步 `rpush` 到该列表（`10.0.0.5:6370 db=1`，与 Web 终端共用）；写入失败仅告警，不影响主通道 |
 
 ### 3.3 实时行情
 
@@ -106,6 +107,23 @@ qtmonitor 通过 Redis 完成三类核心工作：
 
 **Redis 库**：与操作状态、指令队列同属 `db=2`（`make_redis_ctrl()`），与 qtmonitor 现有控制通道一致。
 
+**双格式兼容（对齐 Web 终端）**：同时兼容新格式 `StopBuy:{market}:{acc_id}`（如 `StopBuy:1:3`）。读取优先级：旧格式@db=2 → 新格式@db=2 → 旧格式@新行情库 db=1 → 新格式@新行情库 db=1；写入时两种格式同时更新，并同步写入新行情库 db=1（Web 终端读取侧）。
+
+### 3.7 打板 / 定价买入策略状态
+
+存于新行情库 `10.0.0.5:6370 db=1`（与 Web 终端共用）：
+
+| Key | 类型 | 说明 |
+|---|---|---|
+| `command_status:auto_buy:{code}` | String | 打板策略卡片状态，JSON 数组 `[{account_id, status, params}]` |
+| `command_status:manual_buy:{code}` | String | 定价买入卡片状态，格式同上 |
+| `command_status_auto_buy_codes` / `command_status_manual_buy_codes` | Set | 活跃股票集合，避免全库扫描 |
+| `stg_task:{task_id}` | String | 打板任务快照（启动参数+撤单参数） |
+| `stgconfig:1001:taskid` | String | task_id 日计数器，`{YYYYMMDD}:{n}` |
+| `stgconfig:1001:buy` | Hash | 策略预设（`board` / `priced` 字段） |
+
+status 语义：`1=运行中`，`2=停止`，`3=创建态`，`4=删除态`；全部账户删除后 key 清除并移出活跃集合。
+
 ---
 
 ## 4. 界面按钮逻辑与 Redis 传输指令
@@ -122,9 +140,40 @@ qtmonitor 通过 Redis 完成三类核心工作：
 - 当股票重新出现在撤单界面时，若 Redis 中 `op:status:Cancel_Order:{code}` 的 `status=1`，则自动重置为 `0`
 - 同理，新 code 首次出现时也会触发该重置
 
+**推送指令 JSON**（撤单卡片“关闭/开启撤单”开关，与 Web 终端一致）：
+
+```json
+{
+    "code": "603993",
+    "account_id": 3,
+    "open": 1,
+    "strategy": 3,
+    "type": 3,
+    "auto": 1,
+    "send_time": "2026-06-15 09:30:00.123"
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `strategy` | `3=撤单策略` |
+| `type` | `3=撤单开关`（开启/关闭自动撤单，非真正撤单） |
+| `auto` | `1=按钮状态切换` |
+| `open` | `0=关闭` / `1=开启` |
+
 ---
 
-### 4.2 持仓界面 — "启动/关闭卖出"
+### 4.2 持仓界面 — 按 code 聚合展示
+
+- **前端组件**：`RightPanel` 中今持仓/昨持仓表格（对齐 Web 终端 §4.4）
+- **展示维度**：以 `code` 为维度聚合，默认按代码升序
+  - 汇总行：▼/▶ 代码、名称、可卖数量合计、持仓数量合计、总市值(万)、加权成本、总盈亏
+  - 明细行：点击汇总行展开/折叠，显示各账户的可卖数量、持仓数量、市值、成本、盈亏
+  - 今持仓不显示“操作”列；昨持仓汇总行有“一键开启/关闭卖出”，明细行有单账户“启动/关闭卖出”
+  - 页顶部工具栏“一键开启/关闭卖出”作用于可见（受过滤复选框影响）且可卖>0、状态不一致的明细，弹确认框后逐账户下发
+- **点击明细行**：填充右下卖出表单（股票、涨跌停、最新价）
+
+#### “启动/关闭卖出”（明细行/汇总行）
 
 - **前端按钮**：`RightPanel` 中昨持仓表格每行的操作按钮
 - **状态判断**：根据 `RightPanel._sell_toggle_states[(acc_id, code)]` 或 Redis `op:status:2:{code}`
@@ -319,8 +368,24 @@ qtmonitor 通过 Redis 完成三类核心工作：
   - 当前显示"关闭自动买入" → 点击后设置 value=`2`，按钮变为"开启自动买入"，推送 `open=0`
   - 当前显示"开启自动买入" → 点击后设置 value=`3`，按钮变为"关闭自动买入"，推送 `open=1`
 - **Redis 写操作**：
-  1. `set('SH{acc_id}StopBuy', value)` / `set('SZ{acc_id}StopBuy', value)` —— 更新自动买入总开关（直接调用 `make_redis_ctrl()`）
-  2. `lpush('ctrl:trade:switch', JSON)` —— 发送指令到 C++ 后端（通过 `ctrl.send()`）
+  1. `set('SH{acc_id}StopBuy', value)` / `set('SZ{acc_id}StopBuy', value)` 与 `set('StopBuy:{market}:{acc_id}', value)` —— 两种格式同时更新，并同步写入新行情库 db=1
+  2. `lpush('ctrl:trade:switch', JSON)` + `rpush('usercommand', JSON)` —— 双通道发送指令到后端（通过 `ctrl.send()`）
+- **一键批量操作**：页面顶部提供“一键开启上海 / 一键关闭上海 / 一键开启深圳 / 一键关闭深圳”四个按钮，点击后弹确认框列出所有受影响账户，确认后调用 `buy_task.batch_toggle_auto_buy()`
+
+**批量推送指令 JSON**（仅一条聚合指令）：
+
+```json
+{
+    "account_id": 3,
+    "account_ids": [3, 22, 33],
+    "send_time": "2026-07-08 15:17:01.123",
+    "strategy": 1,
+    "type": 10,
+    "auto": 1,
+    "open": 0,
+    "market": 1
+}
+```
 
 **推送指令 JSON**（账户级自动买入管理）：
 
@@ -350,12 +415,121 @@ qtmonitor 通过 Redis 完成三类核心工作：
 
 ---
 
+### 4.7 打板策略（auto_buy）
+
+- **前端组件**：`BoardStrategyPanel`（`widgets/board_strategy_panel.py`），买入界面“打板策略”子 Tab
+- **数据层**：`data/board_strategy.py`（状态存新行情库 db=1，见 §3.7）
+- **流程**：输入 6 位代码创建卡片（status=3）→ 配置策略（买一量 `board_type=1` / 压单扫板 `board_type=2`）、买入金额(万股)、账户金额(万)、六组撤单参数 → 启动（status=1）→ 停止（status=2）/ 删除（status=4）
+- **task_id**：`next_task_id()` 按天自增 `stgconfig:1001:taskid`，格式 `{user_id}{n:05d}`（如 `100100001`），user_id 固定 1001
+- **金额换算**：万元按涨停价换算股数 `floor(金额×10000÷涨停价÷100)×100`
+- **已报单自动清理**（对齐 Web 终端 §4.12.4）：面板 5 秒刷新时检测活跃集合中的股票是否已在 Mongo `userorder` 出现 `side=1 且 cancelable=True` 委托，命中即 `mark_ordered(code)`（DEL 状态 key + 移出活跃集合）并移除卡片
+
+**启动指令 JSON**（每账户一条）：
+
+```json
+{
+    "code": "002548",
+    "account_id": 3,
+    "open": 1,
+    "strategy": 1,
+    "type": 1,
+    "auto": 1,
+    "board_type": 1,
+    "str_vol": 100,
+    "buyvol": 50000,
+    "task_id": 100100001,
+    "b1vol_enable": 1,
+    "b1vol_sec": 5,
+    "b1vol": 50000,
+    "send_time": "2026-08-11 09:30:00.123"
+}
+```
+
+停止指令同型但 `open=0`；撤单参数六组（防爆头/r1r2/买一量下降/成交撤单/总封单量/大额卖单）随指令携带，万单位字段换算为股数。
+
+---
+
+### 4.8 手动买入 / 定时定量买入（manual_buy）
+
+- **前端组件**：`PricedBuyPanel`（`widgets/priced_buy_panel.py`），买入界面“手动买入”子 Tab
+- **数据层**：`data/priced_buy.py`（状态 `command_status:manual_buy:{code}` + 活跃集合 `command_status_manual_buy_codes`，见 §3.7）
+- **流程**：创建卡片（status=3）→ 选择策略（手动买入 `type=1` / 定时定量买入 `type=2`）→ 填写价格、账户金额(万) → 确认执行
+- **股数计算**：`floor(金额(万)×10000÷价格÷100)×100`，确认弹窗逐账户预览
+- **手动买入**：一次性执行，不改变卡片运行状态；**定时定量买入**：启动后 status=1、输入禁用，可停止（status=2，保留 params）
+
+**手动买入指令 JSON**（每账户一条）：
+
+```json
+{
+    "account_id": 3,
+    "strategy": 1,
+    "type": 1,
+    "auto": 0,
+    "open": 1,
+    "code": "603993",
+    "name": "股票名称",
+    "vol": 26100,
+    "price": 1911,
+    "send_time": "2026-07-16 09:34:25.873"
+}
+```
+
+**定时定量买入指令 JSON**（每账户一条，停止时 `open=0`）：
+
+```json
+{
+    "account_id": 3,
+    "strategy": 1,
+    "type": 2,
+    "auto": 0,
+    "open": 1,
+    "code": "603993",
+    "vol": 100000,
+    "price": 1000,
+    "each_vol": 2000,
+    "interval_ms": 3000,
+    "follow": 1,
+    "send_time": "2026-07-16 09:34:25.873"
+}
+```
+
+---
+
+### 4.9 撤单界面 — 打板策略参数编辑
+
+- **前端按钮**：撤单卡片头部“策略参数”按钮，仅当该股存在打板策略运行中任务（`command_status:auto_buy:{code}` 中 status=1 且 `task_id>0`）时显示
+- **前端弹窗**：`TaskParamsDialog`（`widgets/task_params_dialog.py`），展示六组撤单参数，可编辑
+- **后端处理**：`board_strategy.update_task_params()`
+  1. 从 `stg_task:{task_id}` 读取原快照（校验 user_id），仅更新传入的撤单参数字段，保留买入参数
+  2. 同步更新 `command_status:auto_buy:{code}` 中共享该 `task_id` 账户的 `params`
+  3. 推送 `strategy=4, type=1, auto=1` 的参数更新指令（携带合并后完整参数，万→股换算），通知下游参数变更，不直接撤单
+
+**参数更新指令 JSON**：
+
+```json
+{
+    "code": "002548",
+    "account_id": 3,
+    "open": 1,
+    "strategy": 4,
+    "type": 1,
+    "auto": 1,
+    "task_id": 100100001,
+    "b1vol_enable": 1,
+    "b1vol_sec": 1200,
+    "b1vol": 100000,
+    "send_time": "2026-08-11 09:30:00.123"
+}
+```
+
+---
+
 ## 5. 指令字段规范
 
 | 字段 | 类型 | 取值 | 说明 |
 |---|---|---|---|
-| `strategy` | int | `1/2/3` | `1=买入`, `2=卖出`, `3=撤单` |
-| `type` | int | `0/1/2/3/4/5/10/11` | 卖出：`0=手动卖`, `1=定时定量`, `2=定时定比例`, `3=低买一量`, `4=委卖跟单`, `5=封单下降比例`；撤单：`1=撤单一`, `2=撤全部`；买入任务管理：`10=管理自动买入`, `11=管理股票类型（预留）` |
+| `strategy` | int | `1/2/3/4` | `1=买入`, `2=卖出`, `3=撤单`, `4=打板策略参数更新` |
+| `type` | int | `0/1/2/3/4/5/10/11` | 卖出：`0=手动卖`, `1=定时定量`, `2=定时定比例`, `3=低买一量`, `4=委卖跟单`, `5=封单下降比例`；撤单：`1=撤单一(按单号)`, `2=撤全部(按股票)`, `3=撤单开关`；买入（直接执行）：`1=手动买入`, `2=定时定量买入`；买入任务管理：`10=管理自动买入`, `11=管理股票类型（预留）`；打板策略参数更新：`1` |
 | `auto` | int | `0/1` | `0=直接执行/手动指令`, `1=按钮状态切换` |
 | `open` | int | `0/1` | `0=关闭/无效`, `1=开启/执行` |
 | `account_id` | int | - | 账户 ID |
@@ -368,6 +542,12 @@ qtmonitor 通过 Redis 完成三类核心工作：
 | `each_vol` | int | >0 | 定时定量每笔数量 |
 | `ratio` | int | `1~100` | 定时定比例持仓比例 |
 | `send_time` | str | - | 毫秒级时间字符串，如 `2026-06-15 09:30:00.123` |
+| `name` | str | - | 手动买入时携带的股票名称 |
+| `task_id` | int | - | 打板策略唯一任务 ID，格式 `{user_id}{n:05d}` |
+| `board_type` | int | `1/2` | 打板策略类型：`1=买一量`, `2=压单扫板` |
+| `str_vol` | int | - | 打板策略触发阈值（万股） |
+| `buyvol` | int | - | 打板策略实际买入股数（按金额和涨停价换算） |
+| `account_ids` | list | - | 批量自动买入管理时聚合的账户列表 |
 
 **注意**：所有指令统一携带 `send_time` 字段，价格统一以"分"为单位的整数写入指令队列。
 
@@ -377,12 +557,12 @@ qtmonitor 通过 Redis 完成三类核心工作：
 
 | 界面 | 数据源 | 说明 |
 |---|---|---|
-| 撤单界面（LeftPanel） | MongoDB `UST_Cloud.userorder` + Redis Stream | 只展示有 `cancelable=True` 买入委托的股票，实时更新 fifty 档量能 |
-| 今持仓 | MongoDB `UST_Cloud.userposition` + Redis `tick$:*` | 当日买入或初始持仓为 0 的持仓，用 `last_pr` 计算市值与盈亏 |
-| 昨持仓 | MongoDB `UST_Cloud.userposition` + Redis `tick$:*` | 初始持仓 > 0 的历史持仓，可启动/关闭卖出 |
-| 买委托 | MongoDB `UST_Cloud.userorder` | `side=1`，按时间倒序 |
-| 卖委托 | MongoDB `UST_Cloud.userorder` | `side=2`，按时间倒序 |
-| 账号资产 | MongoDB `UST_Cloud.userasset` | 按市场（沪/深）汇总，只显示 `_ALLOWED_ASSET_IDS` 中的账户 |
+| 撤单界面（LeftPanel） | Redis `ord2:*` + MongoDB `UST_Cloud.userorder` + Redis Stream | 委托优先读 `ord2:{market}:{acc_id}:{order_id}`（Hash），同 (market, acc_id, order_id) 与 Mongo 重复时以 Redis 为准；只展示有 `cancelable=True` 买入委托的股票，实时更新 fifty 档量能 |
+| 今持仓 | Redis `pos2:*` + MongoDB `UST_Cloud.userposition` + Redis `tick:*` | 优先使用 `pos2:{market}:{acc_id}:{code}`；同 (market, acc_id, code) 与 Mongo 重复时以 Redis 为准；当日有买入持仓（T+1 下可卖数量仅含昨仓，今买数量 = `cur_vol - sellable_vol` > 0）的持仓，不依赖委托列表；用 `last_pr` 计算市值与盈亏。按 code 聚合展示（汇总行+点击展开明细），无操作列 |
+| 昨持仓 | Redis `pos2:*` + MongoDB `UST_Cloud.userposition` + Redis `tick:*` | 同上；初始持仓 > 0 的历史持仓。按 code 聚合展示：汇总行提供“一键开启/关闭卖出”（作用于该股票下所有可卖>0且状态不一致的账户），明细行保留单账户“启动/关闭卖出”，页顶部另有一键批量工具栏 |
+| 买委托 | Redis `ord2:*` + MongoDB `UST_Cloud.userorder` | `side=1`，`ord2` 优先，按时间倒序 |
+| 卖委托 | Redis `ord2:*` + MongoDB `UST_Cloud.userorder` | `side=2`，`ord2` 优先，按时间倒序 |
+| 账号资产 | Redis `ast2:*` + MongoDB `UST_Cloud.userasset` | 优先使用 `ast2:{market}:{acc_id}`；同 (market, acc_id) 与 Mongo 重复时以 Redis 为准；按市场（沪/深）汇总，只显示 `_ALLOWED_ASSET_IDS` 中的账户 |
 | 用户摘要 | MongoDB `UST_Cloud.accountinfo` + `Front_Info.CustomList` | 顶部栏显示用户名、总资产、可用保证金 |
 | 卖出目标 | MongoDB `UST_Cloud.user_sell_task` | 状态 `status=1` 的卖出任务股票 |
 | 买入任务管理 | MongoDB `UST_Cloud.accountinfo` + Redis `SH/SZ{acc_id}StopBuy` | 按账户+市场维度展示并切换自动买入总开关 |
@@ -404,7 +584,7 @@ qtmonitor 通过 Redis 完成三类核心工作：
 
 ## 8. 注意事项
 
-1. **指令出口唯一**：所有交易指令统一通过 `ctrl.send()` → `lpush('ctrl:trade:switch', JSON)` 写入，由 C++ 后端消费，不存在其他写入通道。
+1. **指令出口唯一**：所有交易指令统一通过 `ctrl.send()` 写入，由 C++ 后端消费，不存在其他写入通道。`send()` 内部双写两个队列：`lpush('ctrl:trade:switch', JSON)`（主通道）+ `rpush('usercommand', JSON)`（与 Web 终端共用的副本通道）。
 2. **状态持久化**：操作状态保存在 Redis `db=2` 的 `op:status:{op_type}:{code}`；账户级自动买入开关保存在 `SH/SZ{acc_id}StopBuy`。服务端重启后状态不丢失（24h TTL）。
 3. **乐观锁机制**：`ctrl.set_status()` 使用 Redis Pipeline + Watch 实现乐观锁，重试 3 次，避免并发覆盖。
 4. **双模式运行**：
@@ -438,12 +618,17 @@ qtmonitor 通过 Redis 完成三类核心工作：
 | `ui/right_panel.py` | 右侧面板：持仓/资产/委托表格、卖出面板、刷新 Worker |
 | `widgets/stock_card.py` | 股票信息卡片：五十档量能矩阵、用户标签、涨跌停价 |
 | `widgets/sell_panel.py` | 卖出策略面板：策略选择、参数配置、卖出执行 |
-| `widgets/buy_panel.py` | 买入任务面板：账户+市场自动买入开关展示与切换 |
+| `widgets/buy_panel.py` | 买入任务面板：账户+市场自动买入开关展示与切换、一键批量开关 |
+| `widgets/board_strategy_panel.py` | 打板策略面板：卡片创建/启动/停止/删除、已报单自动清理 |
+| `widgets/priced_buy_panel.py` | 手动买入面板：定价买入卡片（手动买入/定时定量买入） |
+| `widgets/task_params_dialog.py` | 打板策略参数编辑弹窗（strategy=4） |
 | `widgets/settings_dialog.py` | 设置弹窗：策略配置、确认开关 |
 | `data/websocket_client.py` | WebSocket 客户端封装：连接、断线重连、回调注册 |
 | `data/live_data.py` | 数据加载/刷新：load_all、refresh_orders、缓存管理 |
 | `data/ctrl.py` | 指令控制：send、set_status、get_status、clear_status、日志审计 |
-| `data/buy_task.py` | 买入任务数据：账户列表、自动买入开关读取/切换 |
+| `data/buy_task.py` | 买入任务数据：账户列表、自动买入开关读取/切换（双格式 key）、一键批量切换 |
+| `data/priced_buy.py` | 定价买入数据：手动买入/定时定量买入卡片状态与指令构造 |
+| `data/board_strategy.py` | 打板策略数据：卡片状态、task_id、任务快照、已报单清理、策略参数更新 |
 | `data/db_client.py` | 数据库客户端工厂：Redis(db=1/2) + MongoDB 连接配置 |
 | `data/connection_pool.py` | 连接池管理：Redis/MongoDB 连接复用 |
 | `data/mock_data.py` | 模拟数据：所有数据源失败时的 fallback |

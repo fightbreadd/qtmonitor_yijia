@@ -512,3 +512,6 @@ pyinstaller qtmonitor.spec --clean
 ---
 
 *文档结束*
+
+cd /home/mgadmin/qtmonitor
+./start.sh

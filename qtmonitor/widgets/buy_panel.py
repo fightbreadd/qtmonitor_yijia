@@ -15,8 +15,8 @@ class BuyPanel(QWidget):
     包含 5 个子模块：
     1. 自动买入管理 —— 账户级自动买入总开关（已实现）。
     2. 股票类型管理 —— 预留。
-    3. 打板策略 —— 预留。
-    4. 手动买入 —— 预留。
+    3. 打板策略 —— 已实现（widgets/board_strategy_panel.py）。
+    4. 手动买入 —— 已实现（widgets/priced_buy_panel.py，手动/定时定量买入卡片）。
     5. 资金划转 —— 预留。
     """
 
@@ -77,6 +77,12 @@ class BuyPanel(QWidget):
     def _build_page(self, key: str, label: str) -> QWidget:
         if key == "auto_buy":
             return self._build_auto_buy_page(label)
+        if key == "board_strategy":
+            from widgets.board_strategy_panel import BoardStrategyPanel
+            return BoardStrategyPanel(self._load_accounts)
+        if key == "manual_buy":
+            from widgets.priced_buy_panel import PricedBuyPanel
+            return PricedBuyPanel(self._load_accounts)
         return self._build_placeholder_page(label)
 
     def _build_placeholder_page(self, label: str) -> QWidget:
@@ -118,6 +124,25 @@ class BuyPanel(QWidget):
         title.setObjectName("buyPageTitle")
         lay.addWidget(title)
 
+        # ── 一键批量工具栏（对齐 Web 终端：一键开启/关闭上海/深圳）────────
+        toolbar = QWidget()
+        tbl = QHBoxLayout(toolbar)
+        tbl.setContentsMargins(0, 0, 0, 0)
+        tbl.setSpacing(6)
+        for text, market, open_val, bg in (
+                ("一键开启上海", 1, 1, "#27ae60"), ("一键关闭上海", 1, 0, "#c0392b"),
+                ("一键开启深圳", 2, 1, "#27ae60"), ("一键关闭深圳", 2, 0, "#c0392b")):
+            b = QPushButton(text)
+            b.setFixedHeight(24)
+            b.setStyleSheet(
+                f"QPushButton{{background:{bg};color:#fff;border:none;"
+                "border-radius:3px;font-size:12px;padding:2px 10px;}}"
+                f"QPushButton:hover{{background:{bg};opacity:0.85;}}")
+            b.clicked.connect(lambda _, m=market, o=open_val: self._on_batch_toggle(m, o))
+            tbl.addWidget(b)
+        tbl.addStretch()
+        lay.addWidget(toolbar)
+
         self._auto_buy_table = QTableWidget(0, 5)
         self._auto_buy_table.setObjectName("buyAutoBuyTable")
         self._auto_buy_table.setHorizontalHeaderLabels(
@@ -134,12 +159,47 @@ class BuyPanel(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         lay.addWidget(self._auto_buy_table, 1)
 
-        hint = QLabel("提示：key 不存在时默认开启自动买入；点击按钮切换 SH/SZ{acc_id}StopBuy 状态。")
+        hint = QLabel("提示：key 不存在时默认开启自动买入；兼容 SH/SZ{acc_id}StopBuy 与 StopBuy:{market}:{acc_id} 两种 key 格式，写入时同时更新。")
         hint.setObjectName("buyHintLabel")
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
         return w
+
+    def _on_batch_toggle(self, market: int, open_val: int):
+        """一键批量开启/关闭某市场的自动买入（对齐 Web 终端：聚合一条指令）。"""
+        accounts = self._last_accounts or self._load_accounts()
+        if not accounts:
+            QMessageBox.warning(self, "无账户", "未获取到可用账户列表")
+            return
+        market_name = "上海" if market == 1 else "深圳"
+        verb = "开启" if open_val else "关闭"
+        names = "、".join(str(n) for n in accounts.values())
+        msg = QMessageBox(self)
+        msg.setWindowTitle(f"确认一键{verb}")
+        msg.setText(f"是否一键{verb}以下账户的{market_name}自动买入？\n\n{names}")
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setStandardButtons(QMessageBox.StandardButton.Ok |
+                               QMessageBox.StandardButton.Cancel)
+        msg.setDefaultButton(QMessageBox.StandardButton.Ok)
+        msg.setStyleSheet(
+            "QMessageBox{background-color:white;} "
+            "QLabel{color:#333;font-size:13px;} "
+            "QPushButton{background:#f0f0f0;color:#333;border:1px solid #bbb;"
+            "border-radius:3px;padding:4px 16px;min-width:60px;} "
+            "QPushButton:default{background:#1565c0;color:white;border:none;}")
+        if msg.exec() != QMessageBox.StandardButton.Ok:
+            return
+        try:
+            _buy_task.batch_toggle_auto_buy(list(accounts.keys()), market, open_val)
+        except Exception as e:
+            QMessageBox.critical(self, "批量操作失败", str(e))
+            return
+        new_value = 3 if open_val == 1 else 2
+        for aid in accounts:
+            self._auto_buy_states[(aid, market)] = new_value
+        print(f"[BuyPanel] 一键{verb}{market_name}自动买入: {list(accounts.keys())}")
+        self._refresh_auto_buy_table()
 
     def _switch(self, key: str):
         self._active_key = key
@@ -231,13 +291,11 @@ class BuyPanel(QWidget):
                 status_map = _buy_task.get_auto_buy_status(list(accounts.keys()))
             except Exception as e:
                 print(f"[BuyPanel] 读取自动买入状态失败: {e}")
-
         if not accounts:
             # 无账号时显示示例行
             accounts = {3: "账号3"}
             self._auto_buy_states[(3, 1)] = 1
             self._auto_buy_states[(3, 2)] = 2
-
         self._last_accounts = accounts
 
         self._auto_buy_table.setRowCount(0)

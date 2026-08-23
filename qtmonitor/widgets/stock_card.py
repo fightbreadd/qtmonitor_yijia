@@ -34,6 +34,7 @@ class StockCard(QWidget):
         self._badge_layout   = None
         self._ever_matched   = set()
         self._holo_dlg       = None
+        self._btn_params     = None
         self._acc_ids        = []
         self._build()
 
@@ -146,6 +147,14 @@ class StockCard(QWidget):
         btn_holo.setFixedHeight(24)
         btn_holo.clicked.connect(self._open_hologram)
 
+        # 策略参数：仅当该股存在打板策略运行中任务时显示（对齐 Web 终端 §4.9.1）
+        btn_params = QPushButton("策略参数")
+        btn_params.setObjectName("btnTaskParams")
+        btn_params.setFixedHeight(24)
+        btn_params.setVisible(False)
+        btn_params.clicked.connect(self._open_task_params)
+        self._btn_params = btn_params
+
         btn_cancel = QPushButton("撤单")
         btn_cancel.setObjectName("btnCancel")
         btn_cancel.setFixedHeight(24)
@@ -158,6 +167,7 @@ class StockCard(QWidget):
         hlay.addWidget(remain_label)
         hlay.addWidget(btn_cancel_off)
         hlay.addWidget(btn_holo)
+        hlay.addWidget(btn_params)
         hlay.addWidget(btn_cancel)
 
         # ── 股票统计行 ─────────────────────────────────────────
@@ -279,6 +289,8 @@ class StockCard(QWidget):
         if self._fund_lbl:
             self._fund_lbl.setText(f"资金: {fund:,.2f}")
 
+        self._refresh_params_btn()
+
     def _recalc_remaining(self):  # 剩手 = 用户挂单首档位置之前所有档的量能之和（衡量需消化的量）
         qx = self._qx_list if self._qx_list else self._snap_list
         if not qx:
@@ -306,6 +318,26 @@ class StockCard(QWidget):
         self._holo_dlg = HologramDialog(self, self.window())
         self._holo_dlg.show()
 
+    def _refresh_params_btn(self):  # 有打板策略运行中任务时才显示“策略参数”按钮
+        if self._btn_params is None:
+            return
+        from data import board_strategy as bs
+        bare_code = self.code[2:] if len(self.code) > 2 else self.code
+        self._btn_params.setVisible(bs.get_running_task(bare_code) is not None)
+
+    def _open_task_params(self):
+        from PyQt6.QtWidgets import QMessageBox
+        from data import board_strategy as bs
+        bare_code = self.code[2:] if len(self.code) > 2 else self.code
+        task = bs.get_running_task(bare_code)
+        if not task:
+            QMessageBox.information(self.window(), "提示", "该股票没有运行中的打板策略任务")
+            return
+        _, task_id, params = task
+        from widgets.task_params_dialog import TaskParamsDialog
+        dlg = TaskParamsDialog(bare_code, task_id, params, self.window())
+        dlg.exec()
+
     def _bind_cancel_btn(self, btn):
         bare_code = self.code[2:] if len(self.code) > 2 else self.code
 
@@ -321,9 +353,9 @@ class StockCard(QWidget):
             if msg.exec() == QMessageBox.StandardButton.Ok:
                 if self._acc_ids:
                     for aid in self._acc_ids:
-                        _send_ctrl({'acc_id': aid, 'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'open': 1})
+                        _send_ctrl({'acc_id': aid, 'code': bare_code, 'strategy': 3, 'cancel_type': 2, 'auto': 0, 'open': 1})
                 else:
-                    _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'open': 1})
+                    _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 2, 'auto': 0, 'open': 1})
 
         btn.clicked.connect(on_click)
 
@@ -333,13 +365,13 @@ class StockCard(QWidget):
         def on_click():
             closing = btn.text() == "关闭撤单"
             open_val = 0 if closing else 1
-            _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 1, 'open': open_val})
+            _send_ctrl({'code': bare_code, 'strategy': 3, 'cancel_type': 3, 'auto': 1, 'open': open_val})
             # ── 写入撤单状态表 ──────────────────────────────────────
             _set_status(
                 code=bare_code,
                 status=0 if closing else 1,
                 strategy="Cancel_Order",
-                cancel_type=1,
+                cancel_type=3,
                 action_type='toggle',
                 source='cancel_panel'
             )

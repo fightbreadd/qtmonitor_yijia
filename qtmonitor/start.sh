@@ -59,12 +59,14 @@ done
 # 启动 x11vnc
 # -shared:  允许多个 VNC 客户端同时连接，避免旧连接残留导致新连接被拒绝
 # -forever: 持续监听新连接
-# -noxdamage / -noxfixes: 在 Xvfb 上更稳定，避免部分客户端闪退
+# -localhost + -noipv6: 仅绑定 127.0.0.1，强制走 SSH 隧道访问（此前 -listen localhost 会同时暴露 [::]:5900 IPv6 端口）
+# 启用 DAMAGE 区域更新（去掉 -noxdamage）：只传变化区域，点击响应明显更快；Xvfb 支持该扩展
+# -wait 5 -deferupdate 1: 降低抓屏轮询间隔，减少点击后的画面延迟
+# -noxfixes: 在 Xvfb 上更稳定，避免部分客户端闪退
 # -cursor arrow: 固定光标，减少光标扩展带来的兼容性问题
-# -listen localhost: 仅本地访问，需通过 SSH 隧道连接
 echo "[启动] x11vnc 端口 5900..."
-x11vnc -display $DISPLAY_NUM -nopw -listen localhost -forever -shared -bg \
-       -noxdamage -noxfixes -cursor arrow -o "$VNC_LOG"
+x11vnc -display $DISPLAY_NUM -nopw -localhost -noipv6 -forever -shared -bg \
+       -wait 5 -deferupdate 1 -noxfixes -cursor arrow -o "$VNC_LOG"
 
 # 清理可能卡住的键盘状态（如 x11vnc 日志里曾出现 key_down=50 Shift_L）
 if command -v xset >/dev/null 2>&1; then

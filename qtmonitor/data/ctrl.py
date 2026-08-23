@@ -7,6 +7,7 @@ from typing import Optional
 from utils.resource_path import app_dir
 
 _r_ctrl = None
+_r_usercmd = None  # usercommand 队列连接（10.0.0.5:6370 db=1，与 Web 终端共用）
 
 # send() 调用监听器，供 UI 实时展示指令流水
 _send_listeners = []
@@ -58,6 +59,14 @@ def _get():  # 懒初始化：首次 send 时建连，避免启动时无谓的�
         from .db_client import make_redis_ctrl
         _r_ctrl = make_redis_ctrl()
     return _r_ctrl
+
+
+def _get_usercmd():  # 懒初始化：usercommand 队列（Web 终端 Rclient_47 等价连接）
+    global _r_usercmd
+    if _r_usercmd is None:
+        from .db_client import make_redis_quote
+        _r_usercmd = make_redis_quote()
+    return _r_usercmd
 
 
 # Operation status: op:status:{op_type}:{code}
@@ -206,6 +215,13 @@ def send(payload: dict, key: str = 'ctrl:trade:switch'):  # 发指令到 Redis �
     try:
         _get().lpush(key, json.dumps(payload, ensure_ascii=False))
         _get().expire(key, 86400)  # 24h TTL
+
+        # 同步写入 Web 终端 usercommand 队列（rpush，双通道下行；失败不影响主通道）
+        try:
+            _get_usercmd().rpush('usercommand', json.dumps(payload, ensure_ascii=False))
+        except Exception as e:
+            print(f'[warn] usercommand push failed: {e}')
+            _r_usercmd = None
         line = f'{ts} | ip={_LOCAL_IP} | {json.dumps(payload, ensure_ascii=False)}'
         _logger.info(line)
         print(f'[ctrl] {line}')

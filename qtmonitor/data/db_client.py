@@ -50,10 +50,10 @@ def make_redis_ctrl() -> redis.Redis:  # db=2：指令队列，lpush 写入，C+
     return _make_redis(db=2)
 
 
-def make_redis_quote() -> redis.Redis:  # 新行情库 10.0.0.5:6370 db=1：tick / stock_static / code_type（无 SSL、无密码）
+def make_redis_quote(decode_responses: bool = True) -> redis.Redis:  # 新行情库 10.0.0.5:6370 db=1：tick / stock_static / code_type / List50 / QxList（无 SSL、无密码）
     return redis.Redis(
         host='10.0.0.5', port=6370, db=1,
-        decode_responses=True,
+        decode_responses=decode_responses,
         socket_timeout=5,
         socket_connect_timeout=5,
         socket_keepalive=True,

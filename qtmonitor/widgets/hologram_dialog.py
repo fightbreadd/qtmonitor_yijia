@@ -2,8 +2,8 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QTableWidget, QTableWidgetItem, QAbstractItemView,
                              QSizePolicy, QPushButton, QApplication,
                              QStyledItemDelegate, QStyleOptionViewItem)
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QBrush
+from PyQt6.QtCore import Qt, QTimer, QEvent, QObject
+from PyQt6.QtGui import QColor, QFont, QBrush, QShortcut, QKeySequence
 
 _FALLBACK_COLOR = "#c0392b"
 _HIGHLIGHT_ROLE = Qt.ItemDataRole.UserRole + 1  # 与 OrderMatrix 保持一致
@@ -12,6 +12,7 @@ _COL_W  = 64   # 每列宽度（px）
 _ROW_H  = 26   # 每行高度（px）
 _HDR_H  = 46   # 标题行高度（px）
 _PAD    = 20   # 上下左右各边距合计（px）
+_MAX_ROWS = 20 # 最多显示行数，超出用滚动条滑动查看
 
 
 class _HighlightDelegate(QStyledItemDelegate):
@@ -30,6 +31,27 @@ class _HighlightDelegate(QStyledItemDelegate):
             super().paint(painter, option, index)
 
 
+class _OutsideClickFilter(QObject):
+    """全局事件过滤器：弹窗可见时点击弹窗之外的位置即关闭。"""
+
+    def __init__(self, dialog):
+        super().__init__(dialog)
+        self._dlg = dialog
+
+    def eventFilter(self, obj, event):
+        if (event.type() == QEvent.Type.MouseButtonPress
+                and self._dlg.isVisible()):
+            w = QApplication.widgetAt(event.globalPosition().toPoint())
+            # 点击位置不在弹窗（及其子控件）内 → 关闭
+            while w is not None:
+                if w is self._dlg:
+                    break
+                w = w.parentWidget() if hasattr(w, 'parentWidget') else None
+            if w is None:
+                self._dlg.close()
+        return False
+
+
 class HologramDialog(QDialog):
     """全息逐笔弹窗 — 10 列网格，用户手数高亮"""
 
@@ -46,6 +68,13 @@ class HologramDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
         self._timer.start(500)
+        # Esc 关闭（显式快捷键，避免焦点在表格上时被吞）
+        esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        esc.setContext(Qt.ShortcutContext.WindowShortcut)
+        esc.activated.connect(self.close)
+        # 点击弹窗之外关闭
+        self._click_filter = _OutsideClickFilter(self)
+        QApplication.instance().installEventFilter(self._click_filter)
         self._refresh()
 
     def _build(self):
@@ -101,7 +130,7 @@ class HologramDialog(QDialog):
         lay.addWidget(self._tbl)
 
     def _apply_cell_sizes(self, rows):
-        """固定列宽行高，对话框精确适配内容尺寸"""
+        """固定列宽行高；高度超出屏幕时压缩表格并启用滚动条，避免弹窗顶出屏幕无法关闭"""
         for c in range(self.COLS):
             self._tbl.setColumnWidth(c, _COL_W)
         for r in range(rows):
@@ -109,11 +138,21 @@ class HologramDialog(QDialog):
 
         tbl_w = self.COLS * _COL_W + 2
         tbl_h = rows * _ROW_H + 2
-        self._tbl.setFixedSize(tbl_w, tbl_h)
 
         dlg_w = tbl_w + _PAD
         dlg_h = tbl_h + _HDR_H + _PAD
 
+        # 最多显示 _MAX_ROWS 行，且不超出屏幕；超出部分滚动查看
+        max_h = min(QApplication.primaryScreen().availableGeometry().height() - 40,
+                    _MAX_ROWS * _ROW_H + 2 + _HDR_H + _PAD)
+        if dlg_h > max_h:
+            dlg_h = max_h
+            tbl_h = dlg_h - _HDR_H - _PAD
+            self._tbl.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        else:
+            self._tbl.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._tbl.setFixedSize(tbl_w, tbl_h)
         self.setFixedSize(dlg_w, dlg_h)
 
         # 定位到父窗口（主界面）中心
@@ -206,4 +245,8 @@ class HologramDialog(QDialog):
 
     def closeEvent(self, event):
         self._timer.stop()
+        app = QApplication.instance()
+        if app is not None and getattr(self, '_click_filter', None) is not None:
+            app.removeEventFilter(self._click_filter)
+            self._click_filter = None
         super().closeEvent(event)

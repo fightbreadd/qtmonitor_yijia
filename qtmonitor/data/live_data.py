@@ -1,4 +1,6 @@
 import json
+import time
+import zlib
 import datetime
 from collections import defaultdict
 from .db_client import make_redis, make_mongo, make_redis_ctrl, make_redis_quote
@@ -24,13 +26,16 @@ _STATIC = {
     'accounts':     None,
     'custom_users': None,
     'date':         None,
+    'stocks_ts':    0.0,  # stocks 上次加载时间戳（跨午夜首次加载可能拿到昨日涨跌停价，需定期刷新）
 }
+_STATIC_STOCKS_TTL = 600  # 秒：stock_static 行情库早盘前才更新，日级缓存会滞昨日涨停价
 
 
 def daily_reset_cache():
     """清空内存中的日级缓存和 stream 缓存，强制下次重新加载。"""
     _STATIC['date'] = None
     _STATIC['stocks'] = None
+    _STATIC['stocks_ts'] = 0.0
     _STATIC['accounts'] = None
     _STATIC['custom_users'] = None
     for stream in _STREAM_CACHE:
@@ -53,31 +58,20 @@ def get_stream_cache(stream_key: str, code: str):
         return None
     return _STREAM_CACHE[stream_key].get(code)
 
-def prime_stream_cache(r, count: int = 3000):
-    """启动/初始连接前，从 Redis Stream 历史消息中回填 _STREAM_CACHE。
-
-    这样 load_all() 在冷启动时也能拿到五十档截面数据，避免 ord_msg_inline 为空。
-    """
-    _TEST_LOCAL = {"000001", "600000"}
-    for stream_key in ('SZticksnap', 'SHticksnap', 'SZtickstream'):
-        if stream_key not in _STREAM_CACHE:
-            continue
-        try:
-            # xrevrange 从新到旧遍历；同一个 code 只保留最新一条
-            seen: dict = {}
-            for entry_id, fields in r.xrevrange(stream_key, count=count):
-                msg = json.loads(fields.get("message", "{}"))
-                code = msg.get("code", "")
-                if not code or code in _TEST_LOCAL:
-                    continue
-                if code not in seen:
-                    seen[code] = msg.get("vol_list", [])
-            for code, vols in seen.items():
-                if vols:
-                    _STREAM_CACHE[stream_key][code] = vols
-            print(f'[prime_stream_cache] {stream_key}: 回填 {len(seen)} 个 code')
-        except Exception as e:
-            print(f'[warn] prime_stream_cache {stream_key}: {e}')
+def prime_stream_cache(r=None, count: int = 3000):  # r/count 保留兼容旧签名；已改从新行情库 List50/QxList 回填
+    """启动时回填 _STREAM_CACHE，供 load_all 冷启动时取五十档/全息初始数据。"""
+    try:
+        n = 0
+        for kind, code, vols in poll_quote_vols({}):
+            if not code or code in _TEST_CODES:
+                continue
+            cache_key = ('SHticksnap' if code.startswith('6') else 'SZticksnap') \
+                if kind == 'snap' else 'SZtickstream'
+            _STREAM_CACHE[cache_key][code] = vols
+            n += 1
+        print(f'[prime_stream_cache] 已从新行情库回填 {n} 个 code')
+    except Exception as e:
+        print(f'[warn] prime_stream_cache: {e}')
 
 
 
@@ -97,8 +91,152 @@ def _last_pr(r, code, market=None):  # r 保留兼容旧签名；最新价改从
         return 0.0
 
 
+def _read_varint(b, i):
+    shift = 0
+    res = 0
+    while True:
+        x = b[i]
+        i += 1
+        res |= (x & 0x7F) << shift
+        if not (x & 0x80):
+            break
+        shift += 7
+    return res, i
+
+
+def _decode_vol_msg(raw):  # 解 zlib + 解析 protobuf，返回 (code, datatime, vols)；失败返回 None
+    try:
+        b = zlib.decompress(raw)
+    except Exception:
+        return None
+    code = ''
+    datatime = ''
+    vols = []
+    i = 0
+    while i < len(b):
+        key, i = _read_varint(b, i)
+        fn, wt = key >> 3, key & 7
+        if wt == 0:          # varint
+            _, i = _read_varint(b, i)
+        elif wt == 1:        # fixed64
+            i += 8
+        elif wt == 5:        # fixed32
+            i += 4
+        elif wt == 2:        # length-delimited
+            ln, i = _read_varint(b, i)
+            raw_f = b[i:i + ln]
+            i += ln
+            if fn == 2:      # code
+                code = raw_f.decode('utf-8', 'ignore')
+            elif fn == 3:    # datatime
+                datatime = raw_f.decode('utf-8', 'ignore')
+            elif fn == 9:    # packed varint 数组（五十档/全息量能）
+                vals = []
+                j = 0
+                while j < len(raw_f):
+                    v, j = _read_varint(raw_f, j)
+                    vals.append(v)
+                vols = vals
+        else:
+            break
+    return (code, datatime, vols) if code else None
+
+
 # ── 新行情库连接（10.0.0.5:6370 db=1，懒加载单例）───────────────
 _QUOTE_R = None
+_QUOTE_RB = None  # 二进制连接（List50/QxList 为 zlib+protobuf 字节流）
+
+
+def _quote_redis_bin():
+    global _QUOTE_RB
+    if _QUOTE_RB is None:
+        _QUOTE_RB = make_redis_quote(decode_responses=False)
+    return _QUOTE_RB
+
+
+def _scan_mget_bin(qb, pattern):  # 二进制版 scan + 分批 mget，返回 {key: raw_bytes}
+    result = {}
+    cur = 0
+    while True:
+        cur, keys = qb.scan(cur, match=pattern, count=1000)
+        if keys:
+            for k, v in zip(keys, qb.mget(keys)):
+                if v is not None:
+                    result[k] = v
+        if cur == 0:
+            break
+    return result
+
+
+def _vol_key(kind, code, market=None):
+    if market is None:
+        market = 1 if code.startswith('6') else 2
+    return f"{kind}:{market}:{code}"
+
+
+def get_list50(code, market=None):  # 新行情库五十档：List50:{market}:{code}
+    global _QUOTE_RB
+    try:
+        raw = _quote_redis_bin().get(_vol_key('List50', code, market))
+        d = _decode_vol_msg(raw) if raw else None
+        return d[2] if d else None
+    except Exception:
+        _QUOTE_RB = None  # 连接异常时重置，下次调用重建
+        return None
+
+
+def get_qxlist(code, market=None):  # 新行情库全息：QxList:{market}:{code}
+    global _QUOTE_RB
+    try:
+        raw = _quote_redis_bin().get(_vol_key('QxList', code, market))
+        d = _decode_vol_msg(raw) if raw else None
+        return d[2] if d else None
+    except Exception:
+        _QUOTE_RB = None
+        return None
+
+
+def poll_quote_vols(last_ids: dict):  # 轮询新行情库 List50:*/QxList:*，返回 [(kind, code, vols)] 仅含 datatime 变化的；last_ids 由调用方持有
+    qb = _quote_redis_bin()
+    updates = []
+    try:
+        for pattern, kind in (('List50:*', 'snap'), ('QxList:*', 'stream')):
+            for k, raw in _scan_mget_bin(qb, pattern).items():
+                d = _decode_vol_msg(raw)
+                if not d:
+                    continue
+                code, datatime, vols = d
+                if datatime and last_ids.get(k) == datatime:
+                    continue
+                last_ids[k] = datatime
+                if vols:
+                    updates.append((kind, code, vols))
+    except Exception:
+        global _QUOTE_RB
+        _QUOTE_RB = None  # 连接异常时重置，下次调用重建
+        raise
+    return updates
+
+# tick 存在性检查短缓存：code -> (has_data, ts)，异常时回退到最近一次结果避免卡片闪烁
+_TICK_CACHE      = {}
+_TICK_CACHE_TTL  = 5
+
+
+def has_tick_data(code, market=None):  # 检查新行情库是否存在该票的 tick 数据（tick:{market}:{code}）
+    global _QUOTE_R
+    now = time.time()
+    if market is None:
+        market = 1 if code.startswith('6') else 2
+    try:
+        ok = bool(_quote_redis().get(f"tick:{market}:{code}"))
+        _TICK_CACHE[code] = (ok, now)
+        return ok
+    except Exception:
+        _QUOTE_R = None  # 连接异常时重置，下次调用重建
+        cached = _TICK_CACHE.get(code)
+        if cached and now - cached[1] < _TICK_CACHE_TTL:
+            return cached[0]
+        return False
 
 
 def _quote_redis():
@@ -154,10 +292,14 @@ def _load_stocks_quote():  # 从新行情库组装股票静态表：stock_static
     return stocks
 
 
-def _ensure_static(ust, fi):  # 股票静态表改自新行情 Redis（日级缓存）；accountinfo/CustomList 仍走 Mongo
-    if _STATIC['date'] == datetime.date.today():
+def _ensure_static(ust, fi):  # 股票静态表改自新行情 Redis（定期刷新防滞昨日涨跌停价）；accountinfo/CustomList 仍走 Mongo 日级缓存
+    today = datetime.date.today()
+    now = time.time()
+    if _STATIC['stocks'] is None or now - _STATIC['stocks_ts'] > _STATIC_STOCKS_TTL:
+        _STATIC['stocks'] = _load_stocks_quote()
+        _STATIC['stocks_ts'] = now
+    if _STATIC['date'] == today:
         return
-    _STATIC['stocks'] = _load_stocks_quote()
     _STATIC['accounts'] = {d['account_id']: d['account_name']
                            for d in ust['accountinfo'].find(
                                {}, {'account_id': 1, 'account_name': 1, '_id': 0})}
@@ -165,12 +307,70 @@ def _ensure_static(ust, fi):  # 股票静态表改自新行情 Redis（日级缓
                                for d in fi['CustomList'].find(
                                    {}, {'acc_id': 1, 'name': 1, '_id': 0})
                                if 'acc_id' in d}
-    _STATIC['date'] = datetime.date.today()
+    _STATIC['date'] = today
 
 
 def get_stocks(ust, fi):  # 供 data_hub / left_panel 复用日级缓存的股票静态表
     _ensure_static(ust, fi)
     return _STATIC['stocks']
+
+
+_ORD2_INT_FIELDS = ('side', 'market', 'account_id', 'order_id', 'vol',
+                    'residual_vol', 'order_state', 'trade_vol', 'send_vol', 'task_id')
+_ORD2_FLOAT_FIELDS = ('price', 'trade_amt')
+
+
+def _ord2_to_doc(h: dict) -> dict:  # Redis ord2 Hash（全字符串）转成与 Mongo userorder 同构的 dict
+    d = dict(h)
+    for f in _ORD2_INT_FIELDS:
+        if f in d:
+            try:
+                d[f] = int(float(d[f]))
+            except (TypeError, ValueError):
+                d[f] = 0
+    for f in _ORD2_FLOAT_FIELDS:
+        if f in d:
+            try:
+                d[f] = float(d[f])
+            except (TypeError, ValueError):
+                d[f] = 0.0
+    d['cancelable'] = str(d.get('cancelable', '')).lower() == 'true'
+    ts = str(d.get('order_time', '') or '')  # 'HHMMSSmmm' → 'HH:MM:SS'
+    if ts.isdigit():
+        ts = ts.zfill(9)
+        d['order_time'] = f'{ts[0:2]}:{ts[2:4]}:{ts[4:6]}'
+    return d
+
+
+def load_orders(ust, side=None):  # 委托：Redis ord2:{market}:{acc_id}:{order_id}(Hash) 优先，Mongo userorder 兜底（与 Web 终端一致）
+    merged = {}
+    try:
+        q = _quote_redis()
+        cur, keys = 0, []
+        while True:
+            cur, ks = q.scan(cur, match='ord2:*', count=1000)
+            keys.extend(ks)
+            if cur == 0:
+                break
+        if keys:
+            pipe = q.pipeline()
+            for k in keys:
+                pipe.hgetall(k)
+            for h in pipe.execute():
+                if not h:
+                    continue
+                d = _ord2_to_doc(h)
+                if side is not None and d.get('side') != side:
+                    continue
+                merged[(d.get('market'), d.get('account_id'), d.get('order_id'))] = d
+    except Exception as e:
+        print(f'[warn] load ord2 from Redis failed: {e}')
+    query = {'side': side} if side is not None else {}
+    for d in ust['userorder'].find(query):
+        key = (d.get('market', 2), d.get('account_id'), d.get('order_id'))
+        if key not in merged:
+            merged[key] = d
+    return list(merged.values())
 
 
 def _build_order_row(d, stocks, acct_name_fn):  # load_all 和 refresh_orders 共用，把 userorder 文档转成 UI dict
@@ -244,26 +444,47 @@ def _sell_off(sell_status, acc_id, code, account=None):
     return _status_is_off(status)
 
 
-def _build_positions(ust, r, stocks, sell_status, acct_name_fn, today_buy_codes=None):  # 返回 (trade_hold, past_hold)，两个调用者共用同一套查询逻辑
-    if today_buy_codes is None:
-        today = datetime.date.today()
-        today_buy_codes = set()
-        for o in ust['userorder'].find({'side': 1}):
-            ts = o.get('order_time')
-            is_today = False
-            if isinstance(ts, datetime.datetime):
-                is_today = (ts.date() == today)
-            elif isinstance(ts, str):
-                if ' ' in ts:
-                    is_today = ts.startswith(str(today))
-                else:
-                    is_today = True
-            if is_today:
-                today_buy_codes.add((o.get('account_id'), o.get('code')))
+def load_positions(ust):  # 持仓：Redis pos2:{market}:{acc_id}:{code} 优先，Mongo userposition 兜底（与 Web 终端一致，字段同名）
+    merged = {}
+    try:
+        for raw in _scan_mget(_quote_redis(), 'pos2:*').values():
+            try:
+                d = json.loads(raw)
+            except Exception:
+                continue
+            if d.get('cur_vol', 0) > 0 or d.get('init_vol', 0) > 0:
+                merged[(d.get('market', 2), d.get('account_id'), d.get('code'))] = d
+    except Exception as e:
+        print(f'[warn] load pos2 from Redis failed: {e}')
+    for d in ust['userposition'].find({'$or': [{'cur_vol': {'$gt': 0}}, {'init_vol': {'$gt': 0}}]}):
+        key = (d.get('market', 2), d.get('account_id'), d.get('code'))
+        if key not in merged:
+            merged[key] = d
+    return list(merged.values())
 
+
+def load_assets(ust):  # 资产：Redis ast2:{market}:{acc_id} 优先，Mongo userasset 兜底（与 Web 终端一致，字段同名）
+    merged = {}
+    try:
+        for raw in _scan_mget(_quote_redis(), 'ast2:*').values():
+            try:
+                d = json.loads(raw)
+            except Exception:
+                continue
+            merged[(d.get('market'), d.get('account_id'))] = d
+    except Exception as e:
+        print(f'[warn] load ast2 from Redis failed: {e}')
+    for d in ust['userasset'].find():
+        key = (d.get('market'), d.get('account_id'))
+        if key not in merged:
+            merged[key] = d
+    return list(merged.values())
+
+
+def _build_positions(ust, r, stocks, sell_status, acct_name_fn):  # 返回 (trade_hold, past_hold)，两个调用者共用同一套查询逻辑
     trade_hold = []
     past_hold = []
-    for d in ust['userposition'].find({'$or': [{'cur_vol': {'$gt': 0}}, {'init_vol': {'$gt': 0}}]}):
+    for d in load_positions(ust):
         code = d['code']
         market = d.get('market', 2)
         last   = _last_pr(r, code, market)
@@ -274,6 +495,7 @@ def _build_positions(ust, r, stocks, sell_status, acct_name_fn, today_buy_codes=
         account_id = d.get('account_id')
         row = {
             'usr':      _usr(acct_name_fn(account_id), market),
+            'acc_id':   account_id,
             'code':     code,
             'codename': stocks.get(code, {}).get('name', code),
             'sellable': d.get('sellable_vol', 0),
@@ -282,18 +504,16 @@ def _build_positions(ust, r, stocks, sell_status, acct_name_fn, today_buy_codes=
             'cost':     round(cost_pr, 2),
             'profit':   round(cur_vol * (last_pr - cost_pr) + (trade_amt - cost_pr * sold_vol), 2),
             'off':      _sell_off(sell_status, account_id, code, acct_name_fn(account_id)),
+            'uplimit':  stocks.get(code, {}).get('uplimit_pr', 0.0),
+            'downlimit': stocks.get(code, {}).get('downlimit_pr', 0.0),
+            'last_pr':  last_pr,
         }
-        is_today_buy = (account_id, code) in today_buy_codes
-        if init_vol == 0 or is_today_buy:
+        # T+1 制度下可卖数量只含昨仓，今买数量 = 当前持仓 - 可卖；不依赖委托列表
+        today_buy_vol = max(cur_vol - d.get('sellable_vol', 0), 0)
+        if today_buy_vol > 0:
             trade_hold.append(row)
         if init_vol > 0:
-            past_hold.append({
-                **row,
-                'acc_id':    account_id,
-                'uplimit':   stocks.get(code, {}).get('uplimit_pr', 0.0),
-                'downlimit': stocks.get(code, {}).get('downlimit_pr', 0.0),
-                'last_pr':   last_pr,
-            })
+            past_hold.append(dict(row))
 
     return trade_hold, past_hold
 
@@ -314,10 +534,10 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
 
     sell_status = _load_sell_status(ust)
 
-    asset_list = list(ust['userasset'].find())
+    asset_list = load_assets(ust)
     asset_map  = {d['account_id']: d for d in asset_list}
 
-    buy_orders_all = list(ust['userorder'].find({'side': 1}))
+    buy_orders_all = load_orders(ust, side=1)
     orders_by_code: dict = defaultdict(list)
     for o in buy_orders_all:
         orders_by_code[o['code']].append(o)
@@ -327,7 +547,8 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
         if code in _TEST_CODES:
             continue
         vol50 = (_STREAM_CACHE['SZticksnap'].get(code)
-                 or _STREAM_CACHE['SHticksnap'].get(code))
+                 or _STREAM_CACHE['SHticksnap'].get(code)
+                 or get_list50(code))
         if not vol50:
             continue
 
@@ -367,8 +588,7 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
             'threshold':         0.0,
         }
 
-    today_buy_codes = set((o.get('account_id'), o.get('code')) for o in buy_orders_all)
-    TRADE_HOLD, PAST_HOLD = _build_positions(ust, r, stocks, sell_status, _acct_name, today_buy_codes)
+    TRADE_HOLD, PAST_HOLD = _build_positions(ust, r, stocks, sell_status, _acct_name)
 
     USR_ASSET = []
     for d in asset_list:
@@ -385,7 +605,7 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
         })
 
     def _orders(side):
-        source = buy_orders_all if side == 1 else ust['userorder'].find({'side': side})
+        source = buy_orders_all if side == 1 else load_orders(ust, side=2)
         result = [_build_order_row(d, stocks, _acct_name)
                   for d in source
                   if d.get('code', '') not in _TEST_CODES]
@@ -435,14 +655,13 @@ def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用�
     def _acct_name(aid):
         return accounts.get(aid) or custom_users.get(aid) or f'账号{aid}'
 
-    asset_list  = list(ust['userasset'].find())
+    asset_list  = load_assets(ust)
     sell_status = _load_sell_status(ust)
 
-    buy_orders_all = list(ust['userorder'].find({'side': 1}))
-    today_buy_codes = set((o.get('account_id'), o.get('code')) for o in buy_orders_all)
+    buy_orders_all = load_orders(ust, side=1)
 
     def _orders(side):
-        source = buy_orders_all if side == 1 else ust['userorder'].find({'side': side})
+        source = buy_orders_all if side == 1 else load_orders(ust, side=2)
         result = [_build_order_row(d, stocks, _acct_name)
                   for d in source
                   if d.get('code', '') not in _TEST_CODES]
@@ -452,7 +671,7 @@ def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用�
     buy_ordin  = _orders(1)
     sell_ordin = _orders(2)
 
-    trade_hold, past_hold = _build_positions(ust, r, stocks, sell_status, _acct_name, today_buy_codes)
+    trade_hold, past_hold = _build_positions(ust, r, stocks, sell_status, _acct_name)
 
     usr_asset = []
     for d in asset_list:

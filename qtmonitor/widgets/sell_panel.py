@@ -73,6 +73,7 @@ class SellPanel(QWidget):
         self._sell_sb_price.setValue(self._sell_stock["current"])
         self._sell_sb_price.setDecimals(2)
         self._sell_sb_price.setFixedWidth(80)
+        self._sell_sb_price.setToolTip(f"涨停: {self._sell_stock.get('uplimit', 0.0):.2f}  |  跌停: {self._sell_stock.get('downlimit', 0.0):.2f}")
         self._sell_sb_price.installEventFilter(self)
         le_price = self._sell_sb_price.findChild(QLineEdit)
         if le_price:
@@ -486,6 +487,9 @@ class SellPanel(QWidget):
         # 手动卖为一次性操作，不返回状态到 op，按钮保持"手动卖"
 
     def update_stock(self, name, code, uplimit, downlimit, current):
+        # 同步 _sell_stock，否则手动卖确认弹窗等处读到的还是初始占位值（显示“无”）
+        self._sell_stock.update({'name': name, 'code': code, 'uplimit': uplimit,
+                                 'downlimit': downlimit, 'current': current})
         if code != self._current_sell_code:
             self._save_current_state()
             self._current_sell_code  = code
@@ -500,6 +504,7 @@ class SellPanel(QWidget):
         self._downlimit = downlimit
         self._sell_sb_fix.setRange(0, 99999)
         self._sell_sb_fix.setToolTip(f"涨停: {uplimit:.2f}  |  跌停: {downlimit:.2f}")
+        self._sell_sb_price.setToolTip(f"涨停: {uplimit:.2f}  |  跌停: {downlimit:.2f}")
         self._sell_sb_fix.setValue(uplimit)
         self._update_auto_sell_hint()
 
