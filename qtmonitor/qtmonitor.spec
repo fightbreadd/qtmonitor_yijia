@@ -1,7 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-PyInstaller spec file for qtmonitor
+PyInstaller spec file for qtmonitor（分发版）
 Usage: pyinstaller qtmonitor.spec --clean
+
+代码保护说明：
+- Python 源码（data/ ui/ widgets/ utils/）不进入 datas，
+  只以编译后的字节码打进 PYZ，dist 目录中不出现 .py 源码文件。
+- 敏感文件（.env、ssl/redis.key 私钥、ssl/ca.crt、tests、*.bak）一律不打包。
+- 仅携带前端必需资源：样式表、WS 服务端公钥证书、默认配置。
 """
 
 import sys
@@ -36,13 +42,10 @@ a = Analysis(
     pathex=[base_dir],
     binaries=binaries,
     datas=[
-        ('styles', 'styles'),
-        ('ssl', 'ssl'),
-        ('settings.json', '.'),
-        ('utils', 'utils'),
-        ('data', 'data'),
-        ('ui', 'ui'),
-        ('widgets', 'widgets'),
+        # 只打包运行必需的资源文件，绝不打包 .py 源码和密钥
+        ('styles/dark_theme.qss', 'styles'),       # 界面样式表（不带 .bak）
+        ('certs/ws/server.crt', 'ssl/ws'),       # WS 服务端公钥证书（真实文件，ssl/ 是本机软链不入库）
+        ('settings.json', '.'),                    # 默认配置
     ],
     hiddenimports=[
         'PyQt6.sip',
@@ -112,7 +115,8 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,
+    # 分发版：不弹出控制台黑窗口（排错时可改回 True）
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
@@ -130,3 +134,17 @@ coll = COLLECT(
     upx_exclude=[],
     name='qtmonitor',
 )
+
+# macOS：打包成 .app 应用包（仅 mac 上构建时生效）
+if sys.platform == 'darwin':
+    from PyInstaller.building.osx import BUNDLE
+    app = BUNDLE(
+        coll,
+        name='qtmonitor.app',
+        icon=None,
+        bundle_identifier='com.qtmonitor.app',
+        info_plist={
+            'NSHighResolutionCapable': 'True',
+            'CFBundleShortVersionString': '1.0.0',
+        },
+    )

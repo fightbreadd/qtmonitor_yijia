@@ -16,6 +16,8 @@ class MainWindow(QMainWindow):
         self.resize(1380, 860)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self._drag_pos = None
+        self._manual_max = False      # Xvfb 无窗口管理器，最大化需手动实现
+        self._normal_geo = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -103,18 +105,12 @@ class MainWindow(QMainWindow):
         btn_settings.setFixedSize(32, 32)
         btn_settings.setToolTip("交易默认设置")
 
-        btn_refresh = QPushButton("刷新")
-        btn_refresh.setObjectName("titleBtn")
-        btn_refresh.setFixedSize(50, 32)
-        btn_refresh.setToolTip("刷新界面数据")
-
         btn_user = QPushButton("👤")
         btn_user.setObjectName("titleBtn")
         btn_user.setFixedSize(32, 32)
 
         lay.addWidget(title)
         lay.addWidget(btn_settings)
-        lay.addWidget(btn_refresh)
         lay.addWidget(btn_user)
         lay.addStretch()
 
@@ -138,7 +134,6 @@ class MainWindow(QMainWindow):
         lay.addWidget(btn_close)
 
         btn_settings.clicked.connect(self._open_settings)
-        btn_refresh.clicked.connect(self._refresh_ui)
 
         bar.mousePressEvent   = self._title_press
         bar.mouseMoveEvent    = self._title_move
@@ -146,10 +141,16 @@ class MainWindow(QMainWindow):
         return bar
 
     def _toggle_max(self):
-        if self.isMaximized():
-            self.showNormal()
+        # Xvfb 上没有窗口管理器，showMaximized() 无人处理，
+        # 改为手动铺满屏幕 / 恢复原尺寸
+        if self._manual_max:
+            if self._normal_geo is not None:
+                self.setGeometry(self._normal_geo)
+            self._manual_max = False
         else:
-            self.showMaximized()
+            self._normal_geo = self.geometry()
+            self.setGeometry(self.screen().geometry())
+            self._manual_max = True
 
     def _title_press(self, event):
         if event.button() == Qt.MouseButton.LeftButton:

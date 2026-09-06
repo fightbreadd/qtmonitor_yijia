@@ -87,6 +87,15 @@ class PricedBuyCard(QFrame):
         self._combo.setStyleSheet(_EDIT_STYLE)
         for p in self.presets:
             self._combo.addItem(p.get("name", p.get("type", "?")))
+        # combo 本体按内容自适应宽度
+        self._combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents)
+        # 下拉弹窗默认只有 combo 那么宽，长文本会被省略号截断（如“定时...买入”）；
+        # 按最长选项文本 + 余量设置弹窗最小宽度，保证完整显示
+        fm = self._combo.fontMetrics()
+        max_w = max(fm.horizontalAdvance(self._combo.itemText(i))
+                    for i in range(self._combo.count()))
+        self._combo.view().setMinimumWidth(max_w + 40)
         self._combo.currentIndexChanged.connect(self.apply_preset)
         srow.addWidget(lbl)
         srow.addWidget(self._combo)

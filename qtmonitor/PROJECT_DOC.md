@@ -515,3 +515,20 @@ pyinstaller qtmonitor.spec --clean
 
 cd /home/mgadmin/qtmonitor
 ./start.sh
+
+
+
+Qt程序 → Xvfb内存渲染 → x11vnc抓屏(每5ms轮询+Damage检测) 
+→ tight编码 → SSH隧道加密 → 网络 → TigerVNC解码显示
+
+
+Xvfb（X Virtual Framebuffer）— 虚拟显示器
+一台没有显示器的 Linux 服务器上，Qt 这类图形程序必须连接一个 X 显示服务才能运行，否则启动就报错。
+Xvfb 就是一个纯软件的"假显示器"
+x11vnc — 屏幕直播员
+VNC 是远程桌面协议。x11vnc 的作用是：把 Xvfb 那块内存里的画面抓取下来，编码后通过网络发给远程的人，同时把远程的鼠标键盘操作转发回去。
+
+
+
+Windows：.exe
+macOS：.app或 .dmg

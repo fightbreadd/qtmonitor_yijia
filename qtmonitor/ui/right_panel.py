@@ -311,7 +311,6 @@ class RightPanel(QWidget):
         t = self._make_table(headers)
         self._fill_order_rows(t, data, show_traded)
         t.setColumnWidth(4, 78)
-        t.cellClicked.connect(lambda r, c, tb=t: self._on_order_cell_click(tb, r, c))
         return t
 
     def _fill_order_rows(self, t, data, show_traded):
@@ -338,26 +337,36 @@ class RightPanel(QWidget):
             self._add_item(t, r, 5, f'{row_data["price"]:.2f}')
             self._add_item(t, r, 6, str(row_data["local_id"]))
             if row_data.get("cancelable"):
-                cancel = QTableWidgetItem("撤单")
-                cancel.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                cancel.setForeground(QColor("#ffffff"))
-                cancel.setBackground(QColor("#c0392b"))
-                cancel.setData(Qt.ItemDataRole.UserRole, row_data)
-                t.setItem(r, 7, cancel)
+                already_sent = str(row_data.get("local_id", "")) in self._cancelled_order_ids
+                btn = QPushButton("已撤单" if already_sent else "撤单")
+                btn.setObjectName("btnTableCancelSent" if already_sent else "btnTableCancel")
+                btn.setStyleSheet(
+                    "background-color:#1565c0;color:#90caf9;border:none;border-radius:3px;padding:2px 8px;font-size:11px;"
+                    if already_sent else
+                    "background-color:#c0392b;color:white;border:none;border-radius:3px;padding:2px 8px;font-size:11px;"
+                )
+                btn.setFixedHeight(22)
+                self._bind_order_cancel(btn, row_data)
+                t.setCellWidget(r, 7, self._wrap_widget(btn))
             else:
                 self._add_item(t, r, 7, "-")
         t.setUpdatesEnabled(True)
         t.verticalScrollBar().setValue(scroll_val)
         t.resizeColumnToContents(0)
 
-    def _on_order_cell_click(self, table, row, col):
-        """点击“撤单”单元格触发撤单（替代原来的行内按钮）。"""
-        if col != 7:
-            return
-        item = table.item(row, col)
-        row_data = item.data(Qt.ItemDataRole.UserRole) if item else None
-        if row_data:
-            self._do_order_cancel(row_data)
+    def _bind_order_cancel(self, btn, row_data):
+        order_id = str(row_data.get("local_id", ""))
+        def on_click():
+            if btn.text() == "已撤单":
+                self._cancelled_order_ids.discard(order_id)
+                btn.setText("撤单"); btn.setObjectName("btnTableCancel")
+                btn.setStyleSheet("background-color:#c0392b;color:white;border:none;border-radius:3px;padding:2px 8px;font-size:11px;")
+                return
+            if self._do_order_cancel(row_data):
+                self._cancelled_order_ids.add(order_id)
+                btn.setText("已撤单"); btn.setObjectName("btnTableCancelSent")
+                btn.setStyleSheet("background-color:#1565c0;color:#90caf9;border:none;border-radius:3px;padding:2px 8px;font-size:11px;")
+        btn.clicked.connect(on_click)
 
     def _wrap_widget(self, widget):
         w = QWidget()
@@ -1018,5 +1027,6 @@ class RightPanel(QWidget):
                 "QPushButton:default:hover{background:#0d47a1;}"
             )
             if msg.exec() != QMessageBox.StandardButton.Ok:
-                return
+                return False
         _send_ctrl({"account_id": acc_id, "code": code, "strategy": 3, "type": 1, "auto": 0, "open": 1, "order_id": order_id})
+        return True

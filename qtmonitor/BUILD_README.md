@@ -1,4 +1,58 @@
-# qtmonitor Windows 打包说明
+# qtmonitor 打包与分发说明
+
+## 分发版的安全设计（别人只能用，不能改代码）
+
+打包时已做以下处理：
+
+| 措施 | 说明 |
+|------|------|
+| 不打包含源码 | `data/`、`ui/`、`widgets/`、`utils/` 的 `.py` 源码**不会**出现在发布包里，只以编译后的字节码嵌入 exe 内部 |
+| 不打包含密钥 | `.env`（MongoDB 密码）、`ssl/redis.key`（Redis 私钥）、`ssl/ca.crt` 一律不打包 |
+| 无控制台窗口 | 分发版不弹出黑色控制台窗口（排错时可在 spec 中改回 `console=True`） |
+| 仅前端资源 | 只带样式表、WS 服务端公钥证书（`ssl/ws/server.crt`）、默认配置 `settings.json` |
+
+> 注意：分发出去的前端**必须连接你的 WS 服务端**（`wss://服务器IP:8765`）才有数据。
+> 因为数据库密码和 Redis 私钥没有打包，用户无法直连数据库（这也是故意的）。
+> 指定服务端地址：在用户机器上设置环境变量 `QTMONITOR_WS_URL=wss://你的服务器:8765`。
+>
+> 另需说明：PyInstaller 打包的字节码理论上可被专业工具提取反编译，能挡住普通用户，
+> 但挡不住专业逆向。如需更强保护，可后续用 Cython 把核心模块编译为二进制。
+
+## GitHub Actions 云打包（Mac / Windows）
+
+仓库已配置 `.github/workflows/build.yml`，无需自己拥有 Mac：
+
+1. 把项目推送到 GitHub 仓库
+2. 仓库页面 → **Actions** → **Build Installers** → **Run workflow**
+3. 等待构建完成，在 Artifacts 中下载：
+   - `qtmonitor-mac.zip` — Mac 版（解压得到 `qtmonitor.app`）
+   - `qtmonitor-windows.zip` — Windows 版（解压得到 `qtmonitor/` 目录）
+4. 打 tag（如 `git tag v1.0.0 && git push origin v1.0.0`）也会自动触发构建
+
+### Mac 用户首次运行
+
+由于 .app 未做 Apple 开发者签名，首次打开会被 Gatekeeper 拦截，二选一：
+
+- 右键点击 `qtmonitor.app` → **打开** → 在弹窗中再点 **打开**
+- 或终端执行：`xattr -dr com.apple.quarantine /path/to/qtmonitor.app`
+
+### 关于源码可见性的提醒
+
+GitHub Actions 打包只需要仓库里有代码，**用户拿到的是构建产物 zip，不含源码**。
+如果仓库设为 Private，用户连源码都接触不到。
+
+### 必须提交到仓库的文件
+
+云打包从仓库拉代码，以下文件必须 commit/push 上去：
+
+- `qtmonitor.spec`（已在 .gitignore 中加了例外 `!qtmonitor.spec`）
+- `.github/workflows/build.yml`
+- `certs/ws/server.crt`（WS 服务端公钥证书。本机的 `ssl/` 是指向 `/home/mgadmin/ssl` 的软链接，Git 无法跟踪，所以打包改用仓库内的真实副本 `certs/ws/server.crt`）
+- 其余源码、styles、settings.json、requirements.txt 等
+
+`.env` 和 `ssl/redis.key` 等密钥已被 .gitignore 排除，**不要**提交。
+
+## 本地手动打包（Windows）
 
 ## 环境要求
 

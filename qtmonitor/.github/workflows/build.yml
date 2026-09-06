@@ -1,0 +1,62 @@
+name: Build Installers
+
+# 手动触发：GitHub 仓库页面 -> Actions -> Build Installers -> Run workflow
+# 打 tag 也会自动触发（如 git tag v1.0.0 && git push origin v1.0.0）
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build .app
+        run: pyinstaller qtmonitor.spec --clean --noconfirm
+
+      - name: Package zip
+        run: |
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent qtmonitor.app qtmonitor-mac.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qtmonitor-mac
+          path: dist/qtmonitor-mac.zip
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build exe
+        run: pyinstaller qtmonitor.spec --clean --noconfirm
+
+      - name: Package zip
+        run: Compress-Archive -Path dist\qtmonitor -DestinationPath dist\qtmonitor-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qtmonitor-windows
+          path: dist/qtmonitor-windows.zip

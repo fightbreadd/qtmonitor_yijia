@@ -83,7 +83,9 @@ def main():
         sell_stock     = SELL_STOCK,
         ws_client      = ws if init_data else None,
     )
-    win.showMaximized()
+    # 以窗口模式启动（1380x860，见 MainWindow.__init__），小屏幕也能看全；
+    # 标题栏的放大按钮仍可随时最大化
+    win.show()
     sys.exit(app.exec())
 
 
