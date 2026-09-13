@@ -111,6 +111,9 @@ celerybeat.pid
 # Environments
 .env
 ssl_server/
+server_users.json
+.jwt_secret
+.qtmonitor_token
 .venv
 env/
 venv/

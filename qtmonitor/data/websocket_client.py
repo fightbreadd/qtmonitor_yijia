@@ -40,6 +40,15 @@ class WSClient:
         self._init_data = None
         self._init_event = threading.Event()
         self._should_reconnect = True
+        # 认证状态（JWT，见 server/auth.py）
+        self.token = None
+        self.auth_ok = False
+        self.auth_error = None
+        self._auth_event = threading.Event()
+        # 短信验证码发送结果（登录前 send_code 流程）
+        self.code_sent_ok = False
+        self.code_sent_error = None
+        self._code_event = threading.Event()
 
     def on(self, msg_type, callback):
         """注册消息回调: on('tick', lambda data: ...)"""
@@ -62,6 +71,23 @@ class WSClient:
                     self._init_data = msg
                     self._init_event.set()
                     self._emit("init", msg)
+                elif msg_type == "auth_ok":
+                    self.token = msg.get("token")
+                    self.auth_ok = True
+                    self.auth_error = None
+                    self._auth_event.set()
+                    self._emit("auth_ok", msg)
+                elif msg_type == "auth_fail":
+                    self.auth_ok = False
+                    self.auth_error = msg.get("reason", "认证失败")
+                    self._should_reconnect = False  # 认证失败不再自动重连
+                    self._auth_event.set()
+                    self._emit("auth_fail", msg)
+                elif msg_type == "code_sent":
+                    self.code_sent_ok = bool(msg.get("ok"))
+                    self.code_sent_error = msg.get("reason")
+                    self._code_event.set()
+                    self._emit("code_sent", msg)
                 elif "data" in msg:
                     self._emit(msg_type, msg["data"])
                 else:
@@ -72,6 +98,14 @@ class WSClient:
         def on_open(ws):
             self.connected = True
             print("[ws client] connected")
+            # 已有 token 时自动重认证（断线重连场景）
+            if self.token:
+                self._auth_event.clear()
+                self.auth_ok = False
+                try:
+                    ws.send(json.dumps({"type": "auth", "token": self.token}))
+                except Exception as e:
+                    print(f"[ws client] re-auth send error: {e}")
 
         def on_close(ws, close_status_code, close_msg):
             self.connected = False
@@ -101,6 +135,45 @@ class WSClient:
         """阻塞等待服务端发送 init 数据，返回后用于启动 MainWindow。"""
         self._init_event.wait(timeout=timeout)
         return self._init_data
+
+    def login(self, username, password):
+        """发送登录请求；结果通过 wait_for_auth() 获取。"""
+        self._auth_event.clear()
+        self.auth_ok = False
+        self.auth_error = None
+        self._should_reconnect = True
+        if self.ws and self.connected:
+            self.ws.send(json.dumps({
+                "type": "login", "username": username, "password": password}))
+
+    def wait_for_auth(self, timeout=12):
+        """阻塞等待认证结果，返回 (ok, error)。"""
+        self._auth_event.wait(timeout=timeout)
+        return self.auth_ok, self.auth_error
+
+    def send_sms_code(self, phone):
+        """请求服务端发送短信验证码；结果通过 wait_for_code_sent() 获取。"""
+        self._code_event.clear()
+        self.code_sent_ok = False
+        self.code_sent_error = None
+        if self.ws and self.connected:
+            self.ws.send(json.dumps({"type": "send_code", "phone": phone}))
+
+    def wait_for_code_sent(self, timeout=8):
+        """阻塞等待验证码发送结果，返回 (ok, error)。"""
+        if not self._code_event.wait(timeout=timeout):
+            return False, "等待验证码发送结果超时"
+        return self.code_sent_ok, self.code_sent_error
+
+    def login_by_code(self, phone, code):
+        """短信验证码登录；结果通过 wait_for_auth() 获取。"""
+        self._auth_event.clear()
+        self.auth_ok = False
+        self.auth_error = None
+        self._should_reconnect = True
+        if self.ws and self.connected:
+            self.ws.send(json.dumps({
+                "type": "login_code", "phone": phone, "code": code}))
 
     def send_cmd(self, payload):
         """发送指令到服务端（服务端会调用 data.ctrl.send 写入 Redis）。"""

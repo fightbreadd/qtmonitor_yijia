@@ -1,0 +1,14 @@
+{
+  "users": {
+    "admin": {
+      "password_hash": "<bcrypt 哈希，用 manage_users.py 生成>",
+      "accounts": "all",
+      "phone": "13800138000"
+    },
+    "client_a": {
+      "password_hash": "<bcrypt 哈希，用 manage_users.py 生成>",
+      "accounts": [3, 22],
+      "phone": "13900139000"
+    }
+  }
+}

@@ -12,6 +12,32 @@ _MARKET_CN   = {1: "沪市", 2: "深市"}
 _TEST_CODES       = {"000001", "600000"}
 _ALLOWED_ASSET_IDS = {3, 22, 23, 24, 30, 96}
 
+
+def _norm_filter(acc_filter):
+    """规范化账户过滤集合；None 表示不过滤（admin）。"""
+    if acc_filter is None:
+        return None
+    return {int(a) for a in acc_filter}
+
+
+def _filter_docs(docs, acc_filter):
+    """按 account_id 过滤原始文档列表（acc_filter 为 None 时原样返回）。"""
+    allow = _norm_filter(acc_filter)
+    if allow is None:
+        return docs
+    return [d for d in docs if d.get('account_id') in allow]
+
+
+def filter_rows(rows, acc_filter):
+    """按 acc_id 过滤 UI 行列表（acc_filter 为 None 时原样返回）。
+
+    供 server/data_hub 按连接过滤 refresh 推送复用。
+    """
+    allow = _norm_filter(acc_filter)
+    if allow is None:
+        return rows
+    return [r for r in rows if r.get('acc_id') in allow]
+
 # ── 模块级 Stream 缓存 ────────────────────────────────────────────
 _STREAM_CACHE = {
     'SZticksnap':   {},   # code -> vol_list (50 ints)
@@ -481,10 +507,10 @@ def load_assets(ust):  # 资产：Redis ast2:{market}:{acc_id} 优先，Mongo us
     return list(merged.values())
 
 
-def _build_positions(ust, r, stocks, sell_status, acct_name_fn):  # 返回 (trade_hold, past_hold)，两个调用者共用同一套查询逻辑
+def _build_positions(ust, r, stocks, sell_status, acct_name_fn, acc_filter=None):  # 返回 (trade_hold, past_hold)，两个调用者共用同一套查询逻辑
     trade_hold = []
     past_hold = []
-    for d in load_positions(ust):
+    for d in _filter_docs(load_positions(ust), acc_filter):
         code = d['code']
         market = d.get('market', 2)
         last   = _last_pr(r, code, market)
@@ -518,7 +544,7 @@ def _build_positions(ust, r, stocks, sell_status, acct_name_fn):  # 返回 (trad
     return trade_hold, past_hold
 
 
-def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需的全量初始数据
+def load_all(acc_filter=None):  # 冷启动时由 main.py 同步调用一次，返回 UI 所需的全量初始数据；acc_filter 非空时按账户过滤
     r   = make_redis()
     mc  = make_mongo()
     ust = mc['UST_Cloud']
@@ -534,10 +560,10 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
 
     sell_status = _load_sell_status(ust)
 
-    asset_list = load_assets(ust)
+    asset_list = _filter_docs(load_assets(ust), acc_filter)
     asset_map  = {d['account_id']: d for d in asset_list}
 
-    buy_orders_all = load_orders(ust, side=1)
+    buy_orders_all = _filter_docs(load_orders(ust, side=1), acc_filter)
     orders_by_code: dict = defaultdict(list)
     for o in buy_orders_all:
         orders_by_code[o['code']].append(o)
@@ -588,7 +614,7 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
             'threshold':         0.0,
         }
 
-    TRADE_HOLD, PAST_HOLD = _build_positions(ust, r, stocks, sell_status, _acct_name)
+    TRADE_HOLD, PAST_HOLD = _build_positions(ust, r, stocks, sell_status, _acct_name, acc_filter)
 
     USR_ASSET = []
     for d in asset_list:
@@ -599,13 +625,14 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
         name = accounts.get(aid, f'账号{aid}')
         mkt_str = '沪市' if market == 1 else '深市'
         USR_ASSET.append({
+            'acc_id':      aid,
             'usr':         f'{name}({mkt_str})',
             'avail_asset': round(d.get('useable_amt', 0) / 10000, 2),
             'avail_fund':  round(d.get('total_amt',   0) / 10000, 2),
         })
 
     def _orders(side):
-        source = buy_orders_all if side == 1 else load_orders(ust, side=2)
+        source = buy_orders_all if side == 1 else _filter_docs(load_orders(ust, side=2), acc_filter)
         result = [_build_order_row(d, stocks, _acct_name)
                   for d in source
                   if d.get('code', '') not in _TEST_CODES]
@@ -632,8 +659,14 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
     total_avail  = sum(d.get('useable_amt', 0) for d in asset_list)
     total_margin = sum(d.get('margin_amt',  0) for d in asset_list)
     total_asset  = sum(d.get('total_amt',   0) for d in asset_list)
+    # 过滤后取该用户名下第一个账户名作为显示名；admin 保持原行为
+    if acc_filter is not None:
+        allow = _norm_filter(acc_filter)
+        username = next((n for aid, n in accounts.items() if aid in allow), '用户')
+    else:
+        username = next(iter(accounts.values()), '用户')
     USER_INFO = {
-        'username':     next(iter(accounts.values()), '用户'),
+        'username':     username,
         'total_avail':  round(total_avail  / 10000),
         'total_margin': round(total_margin / 10000),
         'total_asset':  round(total_asset  / 10000),
@@ -643,7 +676,7 @@ def load_all():  # 冷启动时由 main.py 同步调用一次，返回 UI 所需
             USR_ASSET, BUY_ORDIN, SELL_ORDIN, SELL_STOCK)
 
 
-def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用已缓存的静态表，只刷新持仓/委托/资产
+def refresh_orders(r, mc, acc_filter=None):  # 每 5s 刷新持仓/委托/资产；acc_filter 非空时按账户过滤
     ust = mc['UST_Cloud']
     fi  = mc['Front_Info']
 
@@ -655,13 +688,13 @@ def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用�
     def _acct_name(aid):
         return accounts.get(aid) or custom_users.get(aid) or f'账号{aid}'
 
-    asset_list  = load_assets(ust)
+    asset_list  = _filter_docs(load_assets(ust), acc_filter)
     sell_status = _load_sell_status(ust)
 
-    buy_orders_all = load_orders(ust, side=1)
+    buy_orders_all = _filter_docs(load_orders(ust, side=1), acc_filter)
 
     def _orders(side):
-        source = buy_orders_all if side == 1 else load_orders(ust, side=2)
+        source = buy_orders_all if side == 1 else _filter_docs(load_orders(ust, side=2), acc_filter)
         result = [_build_order_row(d, stocks, _acct_name)
                   for d in source
                   if d.get('code', '') not in _TEST_CODES]
@@ -671,7 +704,7 @@ def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用�
     buy_ordin  = _orders(1)
     sell_ordin = _orders(2)
 
-    trade_hold, past_hold = _build_positions(ust, r, stocks, sell_status, _acct_name)
+    trade_hold, past_hold = _build_positions(ust, r, stocks, sell_status, _acct_name, acc_filter)
 
     usr_asset = []
     for d in asset_list:
@@ -682,6 +715,7 @@ def refresh_orders(r, mc):  # 每 5s 由 RightPanel 后台线程调用；复用�
         name = accounts.get(aid, f'账号{aid}')
         mkt_str = '沪市' if market == 1 else '深市'
         usr_asset.append({
+            'acc_id':      aid,
             'usr':         f'{name}({mkt_str})',
             'avail_asset': round(d.get('useable_amt', 0) / 10000, 2),
             'avail_fund':  round(d.get('total_amt',   0) / 10000, 2),

@@ -141,4 +141,59 @@ WS 连接失败 → 客户端跳过服务端直连数据库：`load_all()` 本�
 | `data/buy_task.py` | 自动买入开关（StopBuy 双格式，ctrl db=2 + 行情 db=1 双写） |
 | `ui/left_panel.py` | 撤单界面（tick/orders 消费、显隐过滤） |
 | `ui/right_panel.py` | 右侧持仓/委托/消息（refresh 消费、ctrl 监听） |
+| `server/auth.py` | WS 登录认证（bcrypt 密码 + JWT）与指令账户归属校验 |
+| `server/sms.py` | 短信验证码发送抽象层（aliyun/tencent/log）与验证码管理 |
+| `manage_users.py` | WS 用户管理 CLI（add/phone/list/del，写 server_users.json） |
+| `ui/login_dialog.py` | 客户端登录弹窗（密码 / 验证码双模式） |
 | `start.sh` | 一键重启（Xvfb/x11vnc/server/main） |
+
+---
+
+## 7. WS 认证与账户过滤（JWT）
+
+> 2026-09-07 新增。解决“无认证裸连即可收发全账户数据/指令”的越权问题（仅覆盖 WS 通道）。
+
+### 7.1 认证协议
+
+```
+客户端连接 → 服务端不推任何数据，10 秒内须完成认证，否则断开
+  {"type":"login","username":..., "password":...}   首次登录
+  {"type":"auth","token":...}                        持 token 重连（断线自动重连用）
+  短信验证码登录：
+  {"type":"send_code","phone":...}                  请求发送验证码
+    → {"type":"code_sent","ok":true|false,"reason":...}，时限放宽到 120 秒
+  {"type":"login_code","phone":..., "code":...}     验证码登录
+成功 → {"type":"auth_ok","token":<JWT>,"accounts":[...]|"all"} → 推送过滤后的 init
+失败 → {"type":"auth_fail","reason":...} → 关闭连接
+```
+
+- JWT：HS256，claims={sub, accounts, exp}，有效期 12 小时；密钥取环境变量
+  `QTMONITOR_JWT_SECRET`，未设置时自动生成并持久化到 `.jwt_secret`（chmod 600）。
+- 用户库：`server_users.json`（不入库不打包），密码 bcrypt 哈希；
+  `accounts:"all"` 为管理员（不做过滤）。用 `manage_users.py` 管理。
+- 短信验证码登录（默认关闭，服务端与客户端均设 `QTMONITOR_SMS_LOGIN=true` 后启用）：
+  用户在用户库中绑定 `phone` 字段后（`manage_users.py add --phone`
+  或 `manage_users.py phone`），可用「手机号 + 验证码」登录。验证码 6 位数字，
+  有效期 5 分钟，重发冷却 60 秒，最多校验 5 次，存服务端内存。发送服务商由
+  `QTMONITOR_SMS_PROVIDER`（aliyun/tencent/log，默认 log 打印到服务端日志）选择，
+  凭证见 `.env.example`。未启用时服务端拒绝 `send_code`/`login_code` 消息，
+  客户端登录窗口只显示密码登录。
+- 客户端 token 存 `app_dir()/.qtmonitor_token`（chmod 600），下次启动免登录。
+- 运行中 token 过期/失效（重连认证被拒）时，客户端自动弹出重新登录窗口；
+  重新登录成功后数据推送自动恢复，无需重启程序。
+
+### 7.2 账户过滤
+
+- **指令**：`cmd` 的 `account_id`/`account_ids`/`acc_id` 必须 ⊆ 该连接授权账户集，
+  否则回 `{"type":"error","reason":"account not allowed"}` 并记审计日志，不执行。
+- **init**：`load_all(acc_filter=...)` 在 load_orders/load_positions/load_assets
+  出口过滤，聚合值（usr_label/fund/USER_INFO 总额）不跨账户。
+- **refresh**：行级按 `acc_id` 过滤后逐连接发送。
+- **orders**：CancelWorker 缓存原始可撤订单，逐连接重算视图。
+- **tick**：行情无账户维度，推给所有已认证连接。
+
+### 7.3 范围说明
+
+本次只保护 WS 通道。客户端 UI 直连 Redis 指令队列（`ctrl:trade:switch`，
+依赖随客户端分发的 redis.crt/redis.key 客户端证书）的通道尚未收编，
+相关证书应视为可随客户端泄露；如需彻底收口，应改为全部指令经 WS 中转。
